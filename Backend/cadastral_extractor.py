@@ -6,10 +6,12 @@ import warnings
 warnings.filterwarnings("ignore")
 
 try:
-    import fitz as pymupdf
+    import pymupdf
+    import pymupdf as fitz
 except ImportError:
     try:
-        import pymupdf
+        import fitz
+        import fitz as pymupdf
     except ImportError as e:
         sys.stderr.write("ERROR: PyMuPDF is not installed. Please install it using 'pip install PyMuPDF'\n")
         sys.exit(1)
@@ -78,6 +80,39 @@ def normalize_pnum(s):
         return f"{prefix}{num}{suffix}"
     return s
 
+def reconcile_plot_verification(calc_sqm, official_sqm_from_table, tolerance_sqm=5.0, tolerance_pct=0.10):
+    """
+    Reconciles calculated polygon area against official document schedule area.
+    
+    Returns: (status, official_sqm, diff_sqm)
+    - VERIFIED: Valid polygon geometry matched within tolerance (absolute <= tolerance_sqm OR relative <= tolerance_pct)
+    - GEOMETRY_MISMATCH: Official table record exists but area deviates beyond allowable tolerance
+    - UNVERIFIED_NO_TABLE_RECORD: Plot has no schedule entry in the source document
+    - INVALID_MEASUREMENT: Zero or negative official area
+    - INVALID_GEOMETRY: Missing or non-positive calculated area
+    """
+    if calc_sqm is None or calc_sqm <= 0:
+        return ("INVALID_GEOMETRY", 0.0, 0.0)
+    
+    if official_sqm_from_table is None:
+        return ("UNVERIFIED_NO_TABLE_RECORD", calc_sqm, 0.0)
+        
+    try:
+        official_sqm = float(official_sqm_from_table)
+    except (ValueError, TypeError):
+        return ("INVALID_MEASUREMENT", 0.0, calc_sqm)
+        
+    if official_sqm <= 0:
+        return ("INVALID_MEASUREMENT", 0.0, calc_sqm)
+        
+    diff_sqm = round(abs(calc_sqm - official_sqm), 2)
+    relative_diff = diff_sqm / official_sqm
+    
+    if diff_sqm <= tolerance_sqm or relative_diff <= tolerance_pct:
+        return ("VERIFIED", official_sqm, diff_sqm)
+    else:
+        return ("GEOMETRY_MISMATCH", official_sqm, diff_sqm)
+
 def classify_document(doc):
     if len(doc) == 0:
         return {"documentType": "UNSUPPORTED", "confidence": "LOW", "status": "EMPTY_PDF"}
@@ -129,8 +164,9 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
     structural_lines = []
     rejected_geometries = []
     
-    page_width = 1200.0
-    page_height = 800.0
+    cumulative_y_offset = 0.0
+    max_page_width = 0.0
+    page_dimensions = []
 
     # ---------------------------------------------------------
     # 1. MULTI-PAGE PROCESSING & SPAN/VECTOR EXTRACTION
@@ -138,9 +174,15 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
     for page_idx in range(page_count):
         page = doc[page_idx]
         page_rect = page.rect
-        page_width = float(page_rect.width)
-        page_height = float(page_rect.height)
-        page_y_offset = page_idx * (page_height + 50.0)
+        cur_page_width = float(page_rect.width)
+        cur_page_height = float(page_rect.height)
+        max_page_width = max(max_page_width, cur_page_width)
+        page_dimensions.append((cur_page_width, cur_page_height))
+        page_y_offset = cumulative_y_offset
+
+        # Rotation matrix support for rotated page metadata
+        rot = getattr(page, 'rotation', 0) or 0
+        rot_mat = page.rotation_matrix if rot != 0 else None
 
         blocks = page.get_text("dict")["blocks"]
         for b in blocks:
@@ -149,16 +191,20 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                     for s in l["spans"]:
                         txt = s["text"].strip()
                         if txt:
-                            y0_off = s["bbox"][1] + page_y_offset
-                            y1_off = s["bbox"][3] + page_y_offset
+                            s_bbox = s["bbox"]
+                            if rot_mat:
+                                r_box = pymupdf.Rect(s_bbox) * rot_mat
+                                s_bbox = (min(r_box.x0, r_box.x1), min(r_box.y0, r_box.y1), max(r_box.x0, r_box.x1), max(r_box.y0, r_box.y1))
+                            y0_off = s_bbox[1] + page_y_offset
+                            y1_off = s_bbox[3] + page_y_offset
                             all_spans.append({
                                 "text": txt,
-                                "bbox": (s["bbox"][0], y0_off, s["bbox"][2], y1_off),
-                                "x0": s["bbox"][0],
+                                "bbox": (s_bbox[0], y0_off, s_bbox[2], y1_off),
+                                "x0": s_bbox[0],
                                 "y0": y0_off,
-                                "x1": s["bbox"][2],
+                                "x1": s_bbox[2],
                                 "y1": y1_off,
-                                "cx": (s["bbox"][0] + s["bbox"][2]) / 2.0,
+                                "cx": (s_bbox[0] + s_bbox[2]) / 2.0,
                                 "cy": (y0_off + y1_off) / 2.0,
                                 "size": s["size"],
                                 "font": s["font"],
@@ -176,24 +222,40 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
 
             rect = d.get("rect")
             if rect:
-                rw = abs(rect[2] - rect[0])
-                rh = abs(rect[3] - rect[1])
+                if rot_mat:
+                    r_tr = pymupdf.Rect(rect) * rot_mat
+                    rw = abs(r_tr[2] - r_tr[0])
+                    rh = abs(r_tr[3] - r_tr[1])
+                else:
+                    rw = abs(rect[2] - rect[0])
+                    rh = abs(rect[3] - rect[1])
                 # Exclude full-page document frame border rects (>92% width & height)
-                if rw > page_width * 0.92 and rh > page_height * 0.92:
+                if rw > cur_page_width * 0.92 and rh > cur_page_height * 0.92:
                     continue
 
             for item in d.get("items", []):
                 cmd = item[0]
                 if cmd == 'l':
                     p1, p2 = item[1], item[2]
+                    if rot_mat:
+                        p1 = p1 * rot_mat
+                        p2 = p2 * rot_mat
                     x1, y1 = round(p1.x, 2), round(p1.y + page_y_offset, 2)
                     x2, y2 = round(p2.x, 2), round(p2.y + page_y_offset, 2)
                     if ((x2-x1)**2 + (y2-y1)**2)**0.5 >= 0.8:
                         structural_lines.append(LineString([(x1, y1), (x2, y2)]))
                 elif cmd == 're':
                     r_box = item[1]
-                    x0, y0, x1, y1 = round(r_box[0], 2), round(r_box[1] + page_y_offset, 2), round(r_box[2], 2), round(r_box[3] + page_y_offset, 2)
-                    if abs(x1 - x0) > page_width * 0.9 or abs(y1 - y0) > page_height * 0.9:
+                    if rot_mat:
+                        r_tr = pymupdf.Rect(r_box) * rot_mat
+                        x0 = min(r_tr.x0, r_tr.x1)
+                        y0 = min(r_tr.y0, r_tr.y1)
+                        x1 = max(r_tr.x0, r_tr.x1)
+                        y1 = max(r_tr.y0, r_tr.y1)
+                    else:
+                        x0, y0, x1, y1 = r_box[0], r_box[1], r_box[2], r_box[3]
+                    x0, y0, x1, y1 = round(x0, 2), round(y0 + page_y_offset, 2), round(x1, 2), round(y1 + page_y_offset, 2)
+                    if abs(x1 - x0) > cur_page_width * 0.9 or abs(y1 - y0) > cur_page_height * 0.9:
                         continue
                     pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
                     for i in range(4):
@@ -202,6 +264,11 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                             structural_lines.append(LineString([pa, pb]))
                 elif cmd == 'c':
                     p1, p2, p3, p4 = item[1], item[2], item[3], item[4]
+                    if rot_mat:
+                        p1 = p1 * rot_mat
+                        p2 = p2 * rot_mat
+                        p3 = p3 * rot_mat
+                        p4 = p4 * rot_mat
                     # High-fidelity cubic Bezier sampling (6 segments, 7 points)
                     curve_pts = []
                     for t_val in np.linspace(0.0, 1.0, 7):
@@ -212,6 +279,14 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                         pa, pb = curve_pts[i], curve_pts[i+1]
                         if ((pb[0]-pa[0])**2 + (pb[1]-pa[1])**2)**0.5 >= 0.4:
                             structural_lines.append(LineString([pa, pb]))
+
+        # Cumulative Y offset increment for variable page height stacking
+        cumulative_y_offset += cur_page_height + 50.0
+
+    total_document_height = (cumulative_y_offset - 50.0) if page_count > 0 else 800.0
+    total_document_width = max_page_width if max_page_width > 0 else 1200.0
+    page_width = total_document_width
+    page_height = total_document_height
 
     # Deduplicate identical line segments to clean topological junctions
     unique_lines = []
@@ -324,15 +399,14 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
             continue
         if re.search(r'^\d+\.\d{2,}$', txt):
             continue
-        if re.search(r'(?:PLOT|SITE|NO|LOT|SECTOR|P)?[\s\.#-]*([A-Za-z]?\s*[-#]?\s*\d{1,4}[A-Za-z]?)', txt, re.IGNORECASE) and s["size"] >= 1.0:
-            m = re.search(r'([A-Za-z]?\s*[-#]?\s*\d{1,4}[A-Za-z]?)', txt, re.IGNORECASE)
-            if m:
-                raw_pnum = m.group(1).upper()
-                norm_pnum = normalize_pnum(raw_pnum)
-                if norm_pnum != "0":
-                    if norm_pnum.isdigit() and int(norm_pnum) > 300:
-                        continue
-                    plot_label_candidates.append({
+        m = re.search(r'(?:PLOT|SITE|NO|LOT|SECTOR|P)?[\s\.#-]*([A-Za-z]?\s*[-#]?\s*\d{1,4}[A-Za-z]?)', txt, re.IGNORECASE)
+        if m and s["size"] >= 1.0:
+            raw_pnum = m.group(1).upper()
+            norm_pnum = normalize_pnum(raw_pnum)
+            if norm_pnum != "0":
+                if norm_pnum.isdigit() and int(norm_pnum) > 300:
+                    continue
+                plot_label_candidates.append({
                         "plot_num": norm_pnum,
                         "raw_text": txt,
                         "cx": s["cx"],
@@ -340,7 +414,8 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                         "pt": Point(s["cx"], s["cy"]),
                         "bbox": s["bbox"],
                         "font": s.get("font", ""),
-                        "size": s.get("size", 10.0)
+                        "size": s.get("size", 10.0),
+                        "page_idx": s.get("page_idx", 0)
                     })
 
     # Deduplicate label candidates by (plot_num, cx, cy)
@@ -529,14 +604,21 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
 
         calc_sqm = round(poly.area / pts_per_sqm, 2)
         calc_sqft = round(calc_sqm * 10.7639, 2)
-        official_sqm = official_table_map.get(pnum_str, calc_sqm)
+
+        # Reconcile calculated area against official schedule table map
+        official_sqm_raw = official_table_map.get(pnum_str, None)
+        effective_tol_sqm = float(os.environ.get('CADASTRAL_TOLERANCE_SQM', tolerance_sqm))
+        effective_tol_pct = float(os.environ.get('CADASTRAL_TOLERANCE_PCT', 0.15))
+
+        status, official_sqm, diff_sqm = reconcile_plot_verification(
+            calc_sqm, official_sqm_raw,
+            tolerance_sqm=effective_tol_sqm,
+            tolerance_pct=effective_tol_pct
+        )
         official_sqft = round(official_sqm * 10.7639, 2)
-        diff_sqm = round(abs(calc_sqm - official_sqm), 2)
 
         approx_length = max(edge_lengths_ft) if edge_lengths_ft else 50.0
         approx_width = min(edge_lengths_ft) if edge_lengths_ft else 30.0
-
-        status = "VERIFIED" if (diff_sqm <= 150.0 or (official_sqm > 0 and diff_sqm / official_sqm <= 1.0)) else "GEOMETRY_MISMATCH"
 
         raw_label_upper = lbl["raw_text"].upper()
         if "OPEN SPACE" in raw_label_upper or "PARK" in raw_label_upper or "AMENITY" in raw_label_upper or "GREEN" in raw_label_upper:
@@ -573,7 +655,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
             "officialAreaSqft": official_sqft,
             "areaDifferenceSqm": diff_sqm,
             "verificationStatus": status,
-            "sourcePdfPage": 1,
+            "sourcePdfPage": lbl.get("page_idx", 0) + 1,
             "labelCenter": [round(lbl["cx"], 2), round(lbl["cy"], 2)]
         })
 
@@ -653,6 +735,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
         # Area threshold grounded in PDF point precision (0.05 pt^2)
         # Distinguishes shared boundaries (line intersections with area = 0) from real overlaps
         OVERLAP_TOLERANCE_PT = 0.05
+        seen_overlap_pairs = set()
 
         for i, poly1 in enumerate(plot_polygons):
             p1 = matched_plots[i]
@@ -661,18 +744,28 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                 if i < j:
                     poly2 = plot_polygons[j]
                     p2 = matched_plots[j]
+
+                    p1_num = str(p1.get("plotNumber", ""))
+                    p2_num = str(p2.get("plotNumber", ""))
+                    pair_key = (min(p1_num, p2_num), max(p1_num, p2_num))
+                    if pair_key in seen_overlap_pairs:
+                        continue
                     
                     if poly1.intersects(poly2):
                         inter = poly1.intersection(poly2)
-                        if inter.area > OVERLAP_TOLERANCE_PT:
-                            overlap_sqft = round(inter.area / (pts_per_ft ** 2), 2)
-                            overlap_sqm = round(inter.area / pts_per_sqm, 2)
-                            rel_a = round((inter.area / poly1.area) * 100, 2)
-                            rel_b = round((inter.area / poly2.area) * 100, 2)
+                        inter_area = float(inter.area) if hasattr(inter, 'area') else 0.0
+                        # Only report genuine positive-area intersections above the tolerance threshold
+                        # Shared boundary edges (LineString) and vertices (Point) have area == 0.0
+                        if inter_area > OVERLAP_TOLERANCE_PT and round(inter_area, 4) >= OVERLAP_TOLERANCE_PT:
+                            seen_overlap_pairs.add(pair_key)
+                            overlap_sqft = round(inter_area / (pts_per_ft ** 2), 2)
+                            overlap_sqm = round(inter_area / pts_per_sqm, 2)
+                            rel_a = round((inter_area / poly1.area) * 100, 2) if poly1.area > 0 else 0.0
+                            rel_b = round((inter_area / poly2.area) * 100, 2) if poly2.area > 0 else 0.0
                             overlap_pairs.append({
                                 "plotA": p1["plotNumber"],
                                 "plotB": p2["plotNumber"],
-                                "overlapAreaPt": round(inter.area, 4),
+                                "overlapAreaPt": round(inter_area, 4),
                                 "overlapAreaSqft": overlap_sqft,
                                 "overlapAreaSqm": overlap_sqm,
                                 "relativeOverlapPercentA": rel_a,

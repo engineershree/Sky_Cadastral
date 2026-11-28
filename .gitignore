@@ -37,4 +37,5 @@ dist-ssr/
 
 # Scratch & temporary testing dumps
 scratch/
+test_output/
 

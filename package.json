@@ -10,7 +10,13 @@
     "server": "node index.js",
     "seed": "node seed.js",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test test/js/unit/*.test.js test/js/integration/*.test.js test/js/regression/*.test.js && python -m pytest test/python",
+    "test:js": "node --test test/js/unit/*.test.js test/js/integration/*.test.js test/js/regression/*.test.js",
+    "test:python": "python -m pytest test/python -v",
+    "test:unit": "node --test test/js/unit/*.test.js && python -m pytest test/python -v",
+    "test:integration": "node --test test/js/integration/*.test.js",
+    "test:regression": "node --test test/js/regression/*.test.js"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^6.0.2",

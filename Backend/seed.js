@@ -7,6 +7,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function runSeed() {
+  if (process.env.NODE_ENV === 'production' && !process.env.ALLOW_PRODUCTION_SEED) {
+    console.error('❌ FATAL: seed.js execution blocked in PRODUCTION environment to prevent data loss.');
+    console.error('To override for explicit staging resets, set ALLOW_PRODUCTION_SEED=true.');
+    process.exit(1);
+  }
+
   console.log('Connecting to Neon PostgreSQL Database...');
   
   try {

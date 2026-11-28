@@ -132,9 +132,16 @@ export function AppProvider({ children }) {
   const API_BASE = PRIMARY_API_BASE;
 
   const safeApiFetch = async (endpoint, options = {}) => {
+    const headers = { ...(options.headers || {}) };
+    const savedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('admin_token') : null;
+    if (savedToken && !headers['Authorization'] && !headers['authorization']) {
+      headers['Authorization'] = `Bearer ${savedToken}`;
+    }
+    const finalOptions = { ...options, headers, credentials: 'include' };
+
     // 1. Try PRIMARY_API_BASE
     try {
-      const res = await fetch(`${PRIMARY_API_BASE}${endpoint}`, options);
+      const res = await fetch(`${PRIMARY_API_BASE}${endpoint}`, finalOptions);
       if (res.ok) return res;
     } catch (e) {
       // Primary backend offline
@@ -143,7 +150,7 @@ export function AppProvider({ children }) {
     // 2. Fallback to /api proxy only in local development if PRIMARY_API_BASE isn't already /api
     if (import.meta.env.DEV && PRIMARY_API_BASE !== '/api') {
       try {
-        const res = await fetch(`/api${endpoint}`, options);
+        const res = await fetch(`/api${endpoint}`, finalOptions);
         if (res.ok) return res;
       } catch (e) {
         // Dev proxy offline
@@ -153,7 +160,7 @@ export function AppProvider({ children }) {
     // 3. Fallback directly to localhost:5000 in dev
     if (import.meta.env.DEV) {
       try {
-        const res = await fetch(`http://localhost:5000/api${endpoint}`, options);
+        const res = await fetch(`http://localhost:5000/api${endpoint}`, finalOptions);
         if (res.ok) return res;
       } catch (e) {
         // Localhost offline
@@ -337,12 +344,29 @@ export function AppProvider({ children }) {
 
   const newDateStr = () => new Date().toISOString().split('T')[0];
 
-  const publishLayout = (layoutId) => {
-    setLayouts((prev) =>
-      prev.map((l) => (l.id === layoutId ? { ...l, status: 'Published' } : l))
-    );
-    logActivity('Published Layout', 'Layout', 'Live on Client Portal', 'publish', 'layout');
-    showToast('Layout & verified plot data successfully PUBLISHED to backend API & Client Portal!');
+  const publishLayout = async (layoutId) => {
+    try {
+      const res = await safeApiFetch('/cadastral/publish-layout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layoutId, override: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setLayouts((prev) =>
+          prev.map((l) => (l.id === layoutId ? { ...l, status: 'Published' } : l))
+        );
+        logActivity('Published Layout', 'Layout', 'Live on Client Portal', 'publish', 'layout');
+        showToast('Layout & verified plot data successfully PUBLISHED to backend API & Client Portal!');
+        return { success: true, layout: data.layout };
+      } else {
+        showToast(data.error || 'Publishing blocked: Requirements not met.', 'error');
+        return { success: false, error: data.error };
+      }
+    } catch (err) {
+      showToast('Error publishing layout to backend API.', 'error');
+      return { success: false, error: err.message };
+    }
   };
 
   const updatePlotPolygonGeometry = async (plotId, newCoordinates) => {
@@ -369,7 +393,7 @@ export function AppProvider({ children }) {
 
     // Sync remote call to Neon DB API
     try {
-      await fetch(`${API_BASE}/plots/${plotId}/geometry`, {
+      await safeApiFetch(`/plots/${plotId}/geometry`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -378,6 +402,10 @@ export function AppProvider({ children }) {
           verifiedBy: currentUser.name
         })
       });
+    } catch (err) {
+      console.log('Backend geometry update fallback');
+    }
+  };
     } catch (e) {
       console.log('Remote Neon DB sync fallback to local cache');
     }
@@ -481,6 +509,11 @@ export function AppProvider({ children }) {
     const cleanEmail = (email || '').trim().toLowerCase();
     const cleanPassword = (password || '').trim();
 
+    if (!cleanEmail || !cleanPassword) {
+      showToast('Please enter both email and password.', 'error');
+      return { success: false, error: 'Email and password are required' };
+    }
+
     try {
       const res = await safeApiFetch('/auth/login', {
         method: 'POST',
@@ -488,30 +521,32 @@ export function AppProvider({ children }) {
         body: JSON.stringify({ email: cleanEmail, password: cleanPassword })
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setIsAuthenticated(true);
-          logActivity('Admin Login Success', '—', '—', 'lock_open', 'general');
-          showToast('Welcome back, Akash Kamble! Login successful.');
-          return { success: true };
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data.success) {
+        if (data.token) {
+          localStorage.setItem('admin_token', data.token);
         }
+        setIsAuthenticated(true);
+        logActivity('Admin Login Success', '—', '—', 'lock_open', 'general');
+        showToast('Welcome back, Akash Kamble! Login successful.');
+        return { success: true };
+      } else if (res.status === 429) {
+        const msg = data.error || 'Too many failed login attempts. Please try again later.';
+        showToast(msg, 'error');
+        return { success: false, error: msg };
+      } else if (res.status === 500) {
+        const msg = data.error || 'Server authentication misconfigured. Contact system administrator.';
+        showToast(msg, 'error');
+        return { success: false, error: msg };
+      } else {
+        const msg = data.error || 'Invalid email or password.';
+        showToast(msg, 'error');
+        return { success: false, error: msg };
       }
     } catch (e) {
-      console.log('Login API remote call error, using local auth logic');
-    }
-
-    if (
-      (cleanEmail === 'admin@skycadastral.in' || cleanEmail === 'admin') &&
-      cleanPassword === 'admin123'
-    ) {
-      setIsAuthenticated(true);
-      logActivity('Admin Login Success', '—', '—', 'lock_open', 'general');
-      showToast('Welcome back, Akash Kamble! Login successful.');
-      return { success: true };
-    } else {
-      showToast('Invalid credentials! Use admin@skycadastral.in / admin123', 'error');
-      return { success: false, error: 'Invalid email or password' };
+      showToast('Authentication network error. Unable to connect to backend.', 'error');
+      return { success: false, error: 'Network error' };
     }
   };
 
@@ -520,6 +555,9 @@ export function AppProvider({ children }) {
       await safeApiFetch('/auth/logout', { method: 'POST' });
     } catch (e) {
       // Local fallback
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('admin_token');
     }
     setIsAuthenticated(false);
     logActivity('Admin Logout', '—', '—', 'lock', 'general');
@@ -539,7 +577,7 @@ export function AppProvider({ children }) {
     setAreas((prev) => [newArea, ...prev]);
 
     try {
-      await fetch(`${API_BASE}/projects`, {
+      await safeApiFetch('/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(areaData)
@@ -558,7 +596,7 @@ export function AppProvider({ children }) {
     );
 
     try {
-      await fetch(`${API_BASE}/projects/${id}`, {
+      await safeApiFetch(`/projects/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updatedFields)
@@ -575,7 +613,7 @@ export function AppProvider({ children }) {
     setAreas((prev) => prev.filter((a) => a.id !== id));
 
     try {
-      await fetch(`${API_BASE}/projects/${id}`, { method: 'DELETE' });
+      await safeApiFetch(`/projects/${id}`, { method: 'DELETE' });
     } catch (err) {
       console.log('Backend area delete fallback');
     }
@@ -731,7 +769,7 @@ export function AppProvider({ children }) {
     setPlots((prev) => [newPlot, ...prev]);
 
     try {
-      await fetch(`${API_BASE}/plots`, {
+      await safeApiFetch('/plots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newPlot)
@@ -761,7 +799,7 @@ export function AppProvider({ children }) {
     );
 
     try {
-      await fetch(`${API_BASE}/plots/${id}`, {
+      await safeApiFetch(`/plots/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updatedFields)
@@ -790,7 +828,7 @@ export function AppProvider({ children }) {
     );
 
     try {
-      await fetch(`${API_BASE}/plots/${plotId}/verify`, {
+      await safeApiFetch(`/plots/${plotId}/verify`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ verificationStatus: 'Verified', verifiedBy })

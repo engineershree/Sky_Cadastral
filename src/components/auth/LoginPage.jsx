@@ -11,12 +11,6 @@ export default function LoginPage() {
   const [errorMessage, setErrorMessage] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const handleAutoFillDemo = () => {
-    setEmail('admin@skycadastral.in');
-    setPassword('admin123');
-    setErrorMessage('');
-  };
-
   const handleSubmit = async (e) => {
     e.preventDefault();
     setErrorMessage('');
@@ -62,27 +56,8 @@ export default function LoginPage() {
             Land Administration Control
           </p>
           <p className="text-xs text-gray-300 mt-2">
-            Sign in with demo credentials to access survey inventory & diary.
+            Sign in with authorized administrator credentials to manage cadastral surveys & layouts.
           </p>
-        </div>
-
-        {/* Demo Credentials Auto-Fill Banner */}
-        <div className="mb-6 p-3.5 bg-[#A67C27]/20 border border-[#A67C27]/40 rounded-xl flex items-center justify-between gap-3 text-xs">
-          <div>
-            <span className="font-bold text-[#A67C27] block text-[11px] uppercase tracking-wider">
-              Demo Access Mode
-            </span>
-            <p className="text-[11px] text-gray-200">
-              User: <code className="bg-black/30 px-1 py-0.5 rounded font-mono text-amber-200">admin</code> | Pass: <code className="bg-black/30 px-1 py-0.5 rounded font-mono text-amber-200">admin123</code>
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleAutoFillDemo}
-            className="px-3 py-1.5 bg-[#A67C27] hover:bg-[#8e681e] text-white text-[11px] font-extrabold rounded-lg shadow-xs transition-all whitespace-nowrap"
-          >
-            Auto-fill
-          </button>
         </div>
 
         {/* Error Message Display */}

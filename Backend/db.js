@@ -19,8 +19,16 @@ export const pool = new Pool({
   ssl: useSsl ? { rejectUnauthorized: false } : false
 });
 
-// Ensure edge_dimensions column exists in plots table
-pool.query("ALTER TABLE plots ADD COLUMN IF NOT EXISTS edge_dimensions JSONB DEFAULT '[]'::jsonb").catch(() => {});
+pool.on('error', (err) => {
+  console.error('❌ [POSTGRES POOL ERROR] Unexpected idle client error:', err.message);
+});
+
+// Ensure edge_dimensions column exists in plots table when connected
+if (connectionString) {
+  pool.query("ALTER TABLE plots ADD COLUMN IF NOT EXISTS edge_dimensions JSONB DEFAULT '[]'::jsonb").catch((err) => {
+    console.warn('⚠️ [DB] Warning adding edge_dimensions column:', err.message);
+  });
+}
 
 // In-Memory fallback store for projects, layouts and plots when PostgreSQL connection is unavailable
 const memoryStore = {
@@ -30,11 +38,20 @@ const memoryStore = {
 };
 
 export const query = async (text, params = []) => {
-  try {
-    return await pool.query(text, params);
-  } catch (err) {
-    return handleMemoryQuery(text, params);
+  if (connectionString) {
+    // When DATABASE_URL is configured, PostgreSQL is the authoritative production source of truth.
+    // Errors must NOT be swallowed or silently converted into fake in-memory success.
+    try {
+      return await pool.query(text, params);
+    } catch (err) {
+      console.error(`❌ [POSTGRES ERROR] Query failed: ${err.message}\nSQL: ${text.slice(0, 100)}...`);
+      throw err;
+    }
   }
+
+  // Isolated development/test fallback only when NO DATABASE_URL is configured
+  console.warn('⚠️ [DB FALLBACK] Executing in-memory query (no DATABASE_URL configured)');
+  return handleMemoryQuery(text, params);
 };
 
 function handleMemoryQuery(text, params) {

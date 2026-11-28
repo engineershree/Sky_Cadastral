@@ -183,6 +183,8 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
             pricePerSqFt: 2200 + (idx % 5) * 100,
             valuation: Math.round((p.officialAreaSqft || p.calculatedAreaSqft) * (2200 + (idx % 5) * 100)),
             status: p.entityType === 'PLOT' ? 'Available' : 'Reserved',
+            sourcePdfPage: p.sourcePdfPage || 1,
+            labelCenter: p.labelCenter || [0, 0],
             verificationStatus: p.verificationStatus,
             valuationNotes: p.verificationStatus === 'VERIFIED'
               ? 'Verified cadastral vector geometry matched against official table area.'

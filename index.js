@@ -11,6 +11,15 @@ import nodemailer from 'nodemailer';
 import { pool, query } from './db.js';
 import { parseCadastralPdf } from './pdf_parser.js';
 import { generatePureCadastralLayout } from './js_cadastral_generator.js';
+import {
+  safeCompare,
+  getAuthSecret,
+  generateAdminToken,
+  generateUserToken,
+  verifyAdminToken,
+  verifyAdminRequest,
+  requireAdminAuth
+} from './auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,10 +28,14 @@ dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const storage = multer.memoryStorage();
-const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024 } }); // 50MB max in-memory
 
-app.use(cors());
+// Trust reverse proxy (Render Cloudflare / Load Balancer) for reliable client IP resolution
+app.set('trust proxy', 1);
+
+const storage = multer.memoryStorage();
+const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024, files: 1 } }); // 50MB max in-memory
+
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '50mb' }));
@@ -111,30 +124,114 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+// Rate limiting & Brute-force protection for login
+const loginAttempts = new Map();
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes lockout
+
 // Auth API Endpoints
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body || {};
-  const cleanEmail = (email || '').trim().toLowerCase();
-  const cleanPassword = (password || '').trim();
+  const clientIp = (req.ip || (req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || '127.0.0.1').trim();
+  const now = Date.now();
 
-  if (
-    (cleanEmail === 'admin@skycadastral.in' || cleanEmail === 'admin') &&
-    cleanPassword === 'admin123'
-  ) {
-    return res.json({
-      success: true,
-      user: {
-        name: 'Akash Kamble',
-        role: 'Lead Land Surveyor & Valuer',
-        email: 'admin@skycadastral.in'
-      },
-      token: 'jwt_demo_token_sky_cadastral_2026'
+  const attemptRecord = loginAttempts.get(clientIp);
+  if (attemptRecord && attemptRecord.blockedUntil && attemptRecord.blockedUntil > now) {
+    const remainingMin = Math.ceil((attemptRecord.blockedUntil - now) / 60000);
+    return res.status(429).json({
+      success: false,
+      error: `Too many failed login attempts. Account temporarily locked for security. Please try again in ${remainingMin} minute(s).`
     });
   }
+
+  // Fail-closed administrator credential configuration check (no default/fallback credentials)
+  const envAdminEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const envAdminPassword = (process.env.ADMIN_PASSWORD || '').trim();
+
+  if (!envAdminEmail || !envAdminPassword) {
+    return res.status(500).json({
+      success: false,
+      error: 'Server authentication misconfigured: Administrator credentials not configured in environment.'
+    });
+  }
+
+  const { email, password } = req.body || {};
+  const cleanEmail = (typeof email === 'string' ? email : '').trim().toLowerCase();
+  const cleanPassword = typeof password === 'string' ? password.trim() : '';
+
+  if (!cleanEmail || !cleanPassword) {
+    return res.status(401).json({ success: false, error: 'Invalid email or password' });
+  }
+
+  const isEmailValid = safeCompare(cleanEmail, envAdminEmail);
+  const isPasswordValid = safeCompare(cleanPassword, envAdminPassword);
+
+  if (isEmailValid && isPasswordValid) {
+    // Reset rate limiter on successful authentication
+    loginAttempts.delete(clientIp);
+
+    try {
+      const user = {
+        name: 'Akash Kamble',
+        role: 'admin',
+        email: cleanEmail
+      };
+      const token = generateAdminToken(user);
+
+      // Set HttpOnly, Secure, SameSite=Strict cookie for browser sessions
+      res.cookie('admin_session', token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        maxAge: 24 * 60 * 60 * 1000 // 24 hours
+      });
+
+      return res.json({
+        success: true,
+        user: {
+          name: user.name,
+          role: 'Lead Land Surveyor & Valuer',
+          email: user.email
+        },
+        token
+      });
+    } catch (err) {
+      console.error('Login error:', err.message);
+      return res.status(500).json({ success: false, error: 'Server authentication misconfigured: Missing secret' });
+    }
+  }
+
+  // Authentication failed: track attempt and apply lockout if threshold reached
+  const attempts = attemptRecord && (now - attemptRecord.firstAttempt < LOGIN_LOCKOUT_MS)
+    ? attemptRecord.count + 1
+    : 1;
+
+  if (attempts >= MAX_LOGIN_ATTEMPTS) {
+    loginAttempts.set(clientIp, {
+      count: attempts,
+      firstAttempt: attemptRecord ? attemptRecord.firstAttempt : now,
+      blockedUntil: now + LOGIN_LOCKOUT_MS
+    });
+    return res.status(429).json({
+      success: false,
+      error: 'Too many failed login attempts. Account temporarily locked for security. Please try again in 15 minutes.'
+    });
+  } else {
+    loginAttempts.set(clientIp, {
+      count: attempts,
+      firstAttempt: attemptRecord ? attemptRecord.firstAttempt : now,
+      blockedUntil: null
+    });
+  }
+
   return res.status(401).json({ success: false, error: 'Invalid email or password' });
 });
 
 app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie('admin_session', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict'
+  });
   return res.json({ success: true, message: 'Logged out successfully' });
 });
 
@@ -166,7 +263,7 @@ async function addAdminNotification(type, title, message, metadata = {}) {
        VALUES ($1, $2, $3, $4, false, NOW())`,
       [notif.id, type, title, message]
     );
-  } catch (e) {}
+  } catch (e) { }
   return notif;
 }
 
@@ -573,7 +670,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
             pdfInput = buf;
             fileSource = 'base64:body';
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -680,6 +777,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
       return {
         id: plotId,
         plotNumber: plotNum,
+        entityType: p.entityType || (String(plotNum).toUpperCase().includes('OPEN SPACE') ? 'OPEN_SPACE' : 'PLOT'),
         polygonGeometry: closedPolygon,
         rawCoordinates: rawGeom,
         edgeDimensions: p.edgeDimensions || [],
@@ -782,21 +880,82 @@ function ensureClosedPolygon(coords) {
 
 // POST /api/cadastral/save-verified-layout - Save Verified Plots & Layout to Database
 app.post('/api/cadastral/save-verified-layout', async (req, res) => {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required to persist verified layouts. Provide Authorization header.'
+    });
+  }
+
+  let client = null;
+  const isPostgres = Boolean(process.env.DATABASE_URL);
+  if (isPostgres) {
+    client = await pool.connect();
+  }
+
   try {
     const { layoutId, projectId, projectName, name, plots, infrastructureGeometry, forensicReport } = req.body;
     const targetLayoutId = layoutId || `LAYOUT-${Date.now()}`;
-    
+
     // Check if all plots in the payload have been verified
     const allPlotsVerified = Array.isArray(plots) && plots.length > 0 && plots.every(
       p => p.verificationStatus === 'Verified' || p.verificationStatus === 'VERIFIED'
     );
-    const layoutStatus = allPlotsVerified ? 'Verified' : 'Needs Verification';
+
+    // Verify missing plot IDs, duplicate IDs, invalid geometry, geometry mismatches, area discrepancies, overlaps, and unverified plots
+    const hasPlotAreaMismatch = Array.isArray(plots) && plots.some(
+      p => p.verificationStatus === 'Mismatch' || 
+           p.verificationStatus === 'Discrepancy' ||
+           (p.documentArea && p.officialAreaSqft && Math.abs(p.documentArea - p.officialAreaSqft) > (p.officialAreaSqft * 0.05))
+    );
+
+    const hasInvalidGeometry = Array.isArray(plots) && plots.some(p => {
+      const geom = p.polygonGeometry || p.coordinates;
+      return !Array.isArray(geom) || geom.length < 3;
+    });
+
+    const hasForensicDiscrepancies = Boolean(
+      forensicReport && (
+        (forensicReport.missingPlotIdsInSource && forensicReport.missingPlotIdsInSource.length > 0) ||
+        (forensicReport.duplicateIdsFound && forensicReport.duplicateIdsFound.length > 0) ||
+        (forensicReport.geometryMismatchCount && forensicReport.geometryMismatchCount > 0) ||
+        (forensicReport.areaDiscrepancyCount && forensicReport.areaDiscrepancyCount > 0) ||
+        (forensicReport.overlapCount && forensicReport.overlapCount > 0)
+      )
+    );
+
+    const hasDiscrepancies = hasForensicDiscrepancies || hasPlotAreaMismatch || hasInvalidGeometry;
+
+    // Conditional automatic publishing policy:
+    // A layout is automatically published IF AND ONLY IF:
+    // 1. autoPublish flag is requested (or approved policy active), AND
+    // 2. All plots are genuinely verified (allPlotsVerified === true), AND
+    // 3. No blocking forensic discrepancies exist (!hasDiscrepancies).
+    // Otherwise, it remains in 'Needs Verification' / 'Draft' status for mandatory human review.
+    let layoutStatus = 'Draft';
+    if (req.body.autoPublish && allPlotsVerified && !hasDiscrepancies) {
+      layoutStatus = 'Published';
+    } else if (allPlotsVerified && !hasDiscrepancies && req.body.status === 'Published') {
+      layoutStatus = 'Published';
+    } else if (hasDiscrepancies || !allPlotsVerified) {
+      layoutStatus = 'Needs Verification';
+    } else {
+      layoutStatus = 'Verified';
+    }
 
     let targetProjectId = projectId || 'AREA-001';
-    const checkProj = await query('SELECT id FROM projects WHERE id = $1', [targetProjectId]);
+
+    const execSql = async (sql, params) => {
+      if (client) return await client.query(sql, params);
+      return await query(sql, params);
+    };
+
+    if (client) await client.query('BEGIN');
+
+    const checkProj = await execSql('SELECT id FROM projects WHERE id = $1', [targetProjectId]);
     if (checkProj.rows.length === 0) {
       try {
-        await query(
+        await execSql(
           `INSERT INTO projects (id, name, owner_name, address, description)
            VALUES ($1, $2, 'Sky Cadastral Surveyor', 'Cadastral Sector', 'Cadastral Vector Area')
            ON CONFLICT (id) DO NOTHING`,
@@ -807,13 +966,42 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       }
     }
 
+    let calculatedWidth = 800;
+    let calculatedHeight = 600;
+    if (Array.isArray(plots) && plots.length > 0) {
+      let maxX = 0, maxY = 0;
+      plots.forEach(p => {
+        const coords = p.polygonGeometry || p.coordinates || [];
+        if (Array.isArray(coords)) {
+          coords.forEach(pt => {
+            if (Array.isArray(pt)) {
+              if (pt[0] > maxX) maxX = pt[0];
+              if (pt[1] > maxY) maxY = pt[1];
+            }
+          });
+        }
+      });
+      if (maxX > 0) calculatedWidth = Math.ceil(maxX);
+      if (maxY > 0) calculatedHeight = Math.ceil(maxY);
+    }
+    if (req.body.boundingWidth) calculatedWidth = Number(req.body.boundingWidth);
+    if (req.body.boundingHeight) calculatedHeight = Number(req.body.boundingHeight);
+    if (forensicReport && forensicReport.pageDimensionsPt && forensicReport.pageDimensionsPt.width) {
+      calculatedWidth = Math.ceil(forensicReport.pageDimensionsPt.width);
+    }
+    if (forensicReport && forensicReport.pageDimensionsPt && forensicReport.pageDimensionsPt.height) {
+      calculatedHeight = Math.ceil(forensicReport.pageDimensionsPt.height);
+    }
+
     // 1. Upsert Layout Record
-    const layoutRes = await query(
-      `INSERT INTO layouts (id, project_id, project_name, name, status, extracted_plots_count, infrastructure_geometry, uploaded_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_DATE)
+    const layoutRes = await execSql(
+      `INSERT INTO layouts (id, project_id, project_name, name, status, extracted_plots_count, infrastructure_geometry, bounding_width, bounding_height, uploaded_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_DATE)
        ON CONFLICT (id) DO UPDATE 
        SET extracted_plots_count = EXCLUDED.extracted_plots_count,
            infrastructure_geometry = EXCLUDED.infrastructure_geometry,
+           bounding_width = EXCLUDED.bounding_width,
+           bounding_height = EXCLUDED.bounding_height,
            status = $5
        RETURNING *`,
       [
@@ -823,12 +1011,14 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
         name || 'Cadastral Plan',
         layoutStatus,
         (plots || []).length,
-        JSON.stringify(infrastructureGeometry || { roads: [], openSpaces: [] })
+        JSON.stringify(infrastructureGeometry || { roads: [], openSpaces: [] }),
+        calculatedWidth,
+        calculatedHeight
       ]
     );
 
     // 2. Clear existing plots for this layout to prevent duplicates
-    await query('DELETE FROM plots WHERE layout_id = $1', [targetLayoutId]);
+    await execSql('DELETE FROM plots WHERE layout_id = $1', [targetLayoutId]);
 
     // 3. Insert each verified plot with structured measurements & dimensions
     const savedPlots = [];
@@ -847,7 +1037,7 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       let geom = p.polygonGeometry || p.coordinates || [];
       geom = ensureClosedPolygon(geom);
 
-      const plotRes = await query(
+      const plotRes = await execSql(
         `INSERT INTO plots (
            id, plot_number, layout_id, project, area, unit, length, width, 
            document_area, facing, facing_road_width, polygon_geometry, 
@@ -880,13 +1070,15 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       savedPlots.push(plotRes.rows[0]);
     }
 
+    if (client) await client.query('COMMIT');
+
     const verifiedPlotsCount = savedPlots.filter(
       p => p.verification_status === 'Verified' || p.verification_status === 'VERIFIED'
     ).length;
     const isOngoing = !allPlotsVerified;
 
-    const bannerMessage = isOngoing 
-      ? 'Cadastral verification is currently in progress for this area. Official demarcation, boundary survey, and land registry validation are underway. Final layout will be published once fully approved.' 
+    const bannerMessage = isOngoing
+      ? 'Cadastral verification is currently in progress for this area. Official demarcation, boundary survey, and land registry validation are underway. Final layout will be published once fully approved.'
       : 'All plot boundary demarcations and legal cadastral records have been officially verified and published.';
 
     res.json({
@@ -897,8 +1089,8 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
         isVerified: allPlotsVerified,
         verificationOngoing: isOngoing,
         status: allPlotsVerified ? 'Verified' : 'Verification Ongoing',
-        message: allPlotsVerified 
-          ? 'All cadastral plot geometries verified and synchronized live.' 
+        message: allPlotsVerified
+          ? 'All cadastral plot geometries verified and synchronized live.'
           : 'Cadastral verification is currently in progress for this area. Official demarcation and land registry validation are underway.',
         totalPlots: savedPlots.length,
         verifiedPlots: verifiedPlotsCount,
@@ -917,8 +1109,13 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       forensicReport
     });
   } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) { }
+    }
     console.error('Save Verified Layout Error:', err);
     res.status(500).json({ success: false, error: err.message });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -994,6 +1191,12 @@ function generateNonOverlappingGrid(inputPlots = []) {
 
 // POST /api/cadastral/fix-overlaps - Authoritative Overlap Resolution & Persistence Endpoint
 app.post('/api/cadastral/fix-overlaps', async (req, res) => {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required to fix overlaps.'
+    });
+  }
   const client = await pool.connect();
   try {
     const { layoutId, plots } = req.body;
@@ -1102,12 +1305,15 @@ app.post('/api/cadastral/fix-overlaps', async (req, res) => {
       message: 'Overlaps resolved into orderly sector grid and persisted to database.'
     });
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    await client.query('ROLLBACK').catch(() => { });
     client.release();
     console.error('Fix Overlaps Error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+// Helper to verify administrator authentication from request headers (imported from ./auth.js)
+// verifyAdminRequest(req) validates signed JWT or server-side ADMIN_API_KEY/ADMIN_TOKEN
 
 // POST /api/cadastral/publish-layout - Enforce Strict Publishing Rules
 app.post('/api/cadastral/publish-layout', async (req, res) => {
@@ -1121,19 +1327,51 @@ app.post('/api/cadastral/publish-layout', async (req, res) => {
       });
     }
 
+    // Security Check: Only authenticated administrators can publish layouts
+    const hasAdminCredentials = verifyAdminRequest(req);
+    if (!hasAdminCredentials) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to publish layouts. Provide Authorization header.'
+      });
+    }
+
     // Resolve target layout (matches either layouts.id or layouts.project_id)
     let targetLayoutId = layoutId;
     const layoutCheck = await query(
       'SELECT id, project_id, status FROM layouts WHERE id = $1 OR project_id = $1 LIMIT 1',
       [layoutId]
     );
-    if (layoutCheck.rows.length > 0) {
-      targetLayoutId = layoutCheck.rows[0].id;
+    if (layoutCheck.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: `Cannot publish: Layout with ID "${layoutId}" does not exist in database.`
+      });
+    }
+    targetLayoutId = layoutCheck.rows[0].id;
+
+    // Check DB plots verification status for layout (case-insensitive check for Verified / VERIFIED / Approved / Published)
+    const unverifiedPlots = await query(
+      `SELECT plot_number, verification_status FROM plots 
+       WHERE layout_id = $1 
+         AND UPPER(COALESCE(verification_status, '')) NOT IN ('VERIFIED', 'PUBLISHED', 'APPROVED')`,
+      [targetLayoutId]
+    );
+
+    const hasUnverified = unverifiedPlots.rows.length > 0;
+    const requestedOverride = Boolean(override || adminApproved);
+
+    // Rule 3, 4, 5: If unverified plots exist, explicit override from authenticated admin is required
+    if (hasUnverified && !requestedOverride) {
+      return res.status(400).json({
+        success: false,
+        error: `Publishing blocked: Layout contains ${unverifiedPlots.rows.length} unverified or mismatched plots. Administrator verification override required to publish.`,
+        unverifiedPlots: unverifiedPlots.rows
+      });
     }
 
-    // Strict Publishing Rules Check
-    const isExplicitlyApproved = Boolean(override || adminApproved || forensicReport?.canPublish === true);
-    if (forensicReport && !isExplicitlyApproved) {
+    // If forensic report has blocking issues and no admin override
+    if (!requestedOverride && forensicReport) {
       if (forensicReport.missingPlotIdsInSource && forensicReport.missingPlotIdsInSource.length > 0) {
         return res.status(400).json({
           success: false,
@@ -1152,6 +1390,12 @@ app.post('/api/cadastral/publish-layout', async (req, res) => {
           error: `Publishing blocked: ${forensicReport.geometryMismatchCount} plots have geometry vs table area mismatches exceeding tolerance.`
         });
       }
+      if (forensicReport.areaDiscrepancyCount && forensicReport.areaDiscrepancyCount > 0) {
+        return res.status(400).json({
+          success: false,
+          error: `Publishing blocked: ${forensicReport.areaDiscrepancyCount} plots have area discrepancies exceeding official tolerance.`
+        });
+      }
       if (forensicReport.overlapCount && forensicReport.overlapCount > 0) {
         return res.status(400).json({
           success: false,
@@ -1160,24 +1404,8 @@ app.post('/api/cadastral/publish-layout', async (req, res) => {
       }
     }
 
-    // Check DB plots verification status for layout (case-insensitive check for Verified / VERIFIED / Approved / Published)
-    const unverifiedPlots = await query(
-      `SELECT plot_number, verification_status FROM plots 
-       WHERE layout_id = $1 
-         AND UPPER(COALESCE(verification_status, '')) NOT IN ('VERIFIED', 'PUBLISHED', 'APPROVED')`,
-      [targetLayoutId]
-    );
-
-    if (unverifiedPlots.rows.length > 0 && !override && !adminApproved) {
-      return res.status(400).json({
-        success: false,
-        error: `Publishing blocked: ${unverifiedPlots.rows.length} plots are unverified or mismatched. Human admin approval required.`,
-        unverifiedPlots: unverifiedPlots.rows
-      });
-    }
-
-    // If override or adminApproved is passed, sync any remaining plots to Verified
-    if (override || adminApproved) {
+    // If authenticated admin approval was verified, sync remaining plots to Verified
+    if (requestedOverride) {
       await query(
         `UPDATE plots SET verification_status = 'Verified' 
          WHERE layout_id = $1 AND UPPER(COALESCE(verification_status, '')) NOT IN ('VERIFIED', 'PUBLISHED', 'APPROVED')`,
@@ -1186,30 +1414,21 @@ app.post('/api/cadastral/publish-layout', async (req, res) => {
     }
 
     // Update layout status to Published
-    let updateRes = await query(
+    const updateRes = await query(
       `UPDATE layouts SET status = 'Published' WHERE id = $1 RETURNING *`,
       [targetLayoutId]
     );
 
-    let publishedLayout = updateRes.rows[0];
-    if (!publishedLayout) {
-      const upsertRes = await query(
-        `INSERT INTO layouts (id, project_id, project_name, name, status, uploaded_at)
-         VALUES ($1, $1, 'Cadastral Layout', 'Demarcation Plan', 'Published', CURRENT_DATE)
-         ON CONFLICT (id) DO UPDATE SET status = 'Published' RETURNING *`,
-        [targetLayoutId]
-      );
-      publishedLayout = upsertRes.rows[0];
-    }
+    const publishedLayout = updateRes.rows[0];
 
-    res.json({
+    return res.json({
       success: true,
       message: 'Layout successfully published to 2D & 3D client platforms!',
       layout: publishedLayout
     });
   } catch (err) {
     console.error('❌ Publish Layout Error:', err);
-    res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -1288,7 +1507,7 @@ app.get('/api/plots', async (req, res) => {
       }
     }
     const { rows } = await query(text, params);
-    
+
     // Map snake_case DB fields to camelCase frontend expectations with structured measurements
     const mapped = rows.map((r) => {
       let geom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
@@ -1343,10 +1562,74 @@ app.get('/api/plots', async (req, res) => {
   }
 });
 
+// GET /api/plots/:id - Get Single Plot Details
+app.get('/api/plots/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { rows } = await query('SELECT * FROM plots WHERE id = $1', [id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Plot not found' });
+    }
+    const r = rows[0];
+    let geom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
+    geom = ensureClosedPolygon(geom);
+    const edgeDims = typeof r.edge_dimensions === 'string' ? JSON.parse(r.edge_dimensions) : (r.edge_dimensions || []);
+    const areaSqft = Number(r.area) || Number(r.document_area) || 0;
+    const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+    let len = Number(r.length) || (areaSqft > 0 ? Math.round(Math.sqrt(areaSqft * 1.6)) : 50);
+    let wid = Number(r.width) || (areaSqft > 0 && len > 0 ? Math.round(areaSqft / len) : 30);
+
+    res.json({
+      id: r.id,
+      plotNumber: r.plot_number,
+      layoutId: r.layout_id,
+      project: r.project,
+      area: areaSqft,
+      officialAreaSqft: areaSqft,
+      officialAreaSqm: areaSqm,
+      calculatedAreaSqft: areaSqft,
+      calculatedAreaSqm: areaSqm,
+      documentArea: Number(r.document_area) || areaSqft,
+      unit: r.unit || 'sq.ft',
+      length: len,
+      width: wid,
+      edgeDimensions: (edgeDims && edgeDims.length > 0) ? edgeDims : [
+        { side: 'North', length: wid },
+        { side: 'South', length: wid },
+        { side: 'East', length: len },
+        { side: 'West', length: len }
+      ],
+      facing: r.facing || 'East',
+      facingRoadWidth: Number(r.facing_road_width) || 30,
+      polygonGeometry: geom,
+      coordinates: geom,
+      valuation: Number(r.valuation) || Math.round(areaSqft * (Number(r.price_per_sqft) || 2200)),
+      pricePerSqFt: Number(r.price_per_sqft) || 2200,
+      status: r.status || 'Available',
+      location: r.location || 'Sector 1',
+      customerName: r.customer_name || '',
+      customerPhone: r.customer_phone || '',
+      verifiedBy: r.verified_by || '',
+      verifiedAt: r.verified_at || '',
+      verificationStatus: r.verification_status || 'Verified',
+      valuationNotes: r.valuation_notes || ''
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 4. PUT /api/plots/:id/geometry - Update Vector Polygon Vertices
 app.put('/api/plots/:id/geometry', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to edit plot geometry.'
+      });
+    }
+
     const { polygonGeometry, area, verifiedBy } = req.body;
 
     const plotRes = await query('SELECT * FROM plots WHERE id = $1', [id]);
@@ -1354,8 +1637,17 @@ app.put('/api/plots/:id/geometry', async (req, res) => {
       return res.status(404).json({ error: 'Plot not found' });
     }
 
+    // Validate polygon geometry
+    const closedGeom = ensureClosedPolygon(polygonGeometry);
+    if (!Array.isArray(closedGeom) || closedGeom.length < 4) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid polygon geometry: must be an array with at least 4 vertices for closed ring.'
+      });
+    }
+
     const oldPlot = plotRes.rows[0];
-    const newGeomStr = JSON.stringify(polygonGeometry);
+    const newGeomStr = JSON.stringify(closedGeom);
 
     // Update Plot in Neon DB
     const updateRes = await query(
@@ -1382,11 +1674,76 @@ app.put('/api/plots/:id/geometry', async (req, res) => {
 app.post('/api/layouts/:id/publish', async (req, res) => {
   try {
     const { id } = req.params;
+    const { override, adminApproved } = req.body || {};
+
+    const hasAdminAuth = verifyAdminRequest(req);
+    if (!hasAdminAuth) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to publish layouts. Provide Authorization header.'
+      });
+    }
+
+    // Check if layout exists
+    const layoutCheck = await query('SELECT id FROM layouts WHERE id = $1', [id]);
+    if (layoutCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, error: `Layout with ID "${id}" not found.` });
+    }
+
+    // Check if unverified plots exist for layout
+    const unverifiedPlots = await query(
+      `SELECT plot_number, verification_status FROM plots 
+       WHERE layout_id = $1 
+         AND UPPER(COALESCE(verification_status, '')) NOT IN ('VERIFIED', 'PUBLISHED', 'APPROVED')`,
+      [id]
+    );
+
+    const requestedOverride = Boolean(override || adminApproved);
+
+    if (unverifiedPlots.rows.length > 0 && !requestedOverride) {
+      return res.status(400).json({
+        success: false,
+        error: `Publishing blocked: Layout contains ${unverifiedPlots.rows.length} unverified or mismatched plots. Administrator verification override required.`
+      });
+    }
+
+    if (unverifiedPlots.rows.length > 0 && requestedOverride) {
+      await query(
+        `UPDATE plots SET verification_status = 'Verified' 
+         WHERE layout_id = $1 AND UPPER(COALESCE(verification_status, '')) NOT IN ('VERIFIED', 'PUBLISHED', 'APPROVED')`,
+        [id]
+      );
+    }
+
     const { rows } = await query(
       `UPDATE layouts SET status = 'Published' WHERE id = $1 RETURNING *`,
       [id]
     );
     res.json({ success: true, message: 'Layout published to Client Portal', layout: rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/layouts/:id/unpublish - Unpublish Layout from Portal
+app.post('/api/layouts/:id/unpublish', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required.'
+      });
+    }
+    const layoutCheck = await query('SELECT id FROM layouts WHERE id = $1', [id]);
+    if (layoutCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, error: `Layout with ID "${id}" not found.` });
+    }
+    const { rows } = await query(
+      `UPDATE layouts SET status = 'Needs Verification' WHERE id = $1 RETURNING *`,
+      [id]
+    );
+    res.json({ success: true, message: 'Layout unpublished successfully', layout: rows[0] });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1400,14 +1757,16 @@ app.post('/api/layouts/:id/publish', async (req, res) => {
 app.get('/api/client/areas', async (req, res) => {
   try {
     const projectsRes = await query('SELECT * FROM projects ORDER BY created_at DESC');
-    const layoutsRes = await query('SELECT * FROM layouts ORDER BY created_at DESC');
+    const layoutsRes = await query("SELECT * FROM layouts WHERE status = 'Published' ORDER BY created_at DESC");
     const plotsCountRes = await query('SELECT layout_id, project, COUNT(*) as count FROM plots GROUP BY layout_id, project');
 
     const projects = projectsRes.rows;
     const layouts = layoutsRes.rows;
     const plotCounts = plotsCountRes.rows;
 
-    const areasList = projects.map((proj) => {
+    const areasList = [];
+
+    projects.forEach((proj) => {
       const projLayouts = layouts.filter(
         (l) => l.project_id === proj.id || (l.project_name && l.project_name.toLowerCase() === proj.name.toLowerCase())
       );
@@ -1433,40 +1792,26 @@ app.get('/api/client/areas', async (req, res) => {
         };
       });
 
-      if (mappedLayouts.length === 0) {
-        mappedLayouts.push({
+      if (mappedLayouts.length > 0) {
+        areasList.push({
           id: proj.id,
-          layoutId: proj.id,
-          name: `${proj.name} Master Plan`,
-          layoutName: `${proj.name} Master Plan`,
-          status: 'Published',
-          pdfUrl: '',
-          pdfName: '',
-          fileSize: '',
-          boundingWidth: 800,
-          boundingHeight: 600,
-          plotCount: totalPlots
+          projectId: proj.id,
+          layoutId: mappedLayouts[0].id,
+          name: proj.name,
+          ownerName: proj.owner_name || '',
+          address: proj.address || '',
+          location: proj.address || '',
+          description: proj.description || '',
+          status: mappedLayouts[0].status || 'Published',
+          pdfUrl: mappedLayouts[0].pdfUrl || '',
+          pdfName: mappedLayouts[0].pdfName || '',
+          fileSize: mappedLayouts[0].fileSize || '',
+          boundingWidth: mappedLayouts[0].boundingWidth || 800,
+          boundingHeight: mappedLayouts[0].boundingHeight || 600,
+          plotCount: totalPlots || mappedLayouts[0].plotCount || 0,
+          layouts: mappedLayouts
         });
       }
-
-      return {
-        id: proj.id,
-        projectId: proj.id,
-        layoutId: mappedLayouts[0].id,
-        name: proj.name,
-        ownerName: proj.owner_name || '',
-        address: proj.address || '',
-        location: proj.address || '',
-        description: proj.description || '',
-        status: 'Published',
-        pdfUrl: mappedLayouts[0].pdfUrl || '',
-        pdfName: mappedLayouts[0].pdfName || '',
-        fileSize: mappedLayouts[0].fileSize || '',
-        boundingWidth: mappedLayouts[0].boundingWidth || 800,
-        boundingHeight: mappedLayouts[0].boundingHeight || 600,
-        plotCount: totalPlots || mappedLayouts[0].plotCount || 0,
-        layouts: mappedLayouts
-      };
     });
 
     layouts.forEach((l) => {
@@ -1548,6 +1893,7 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
         l.bounding_width,
         l.bounding_height,
         l.extracted_plots_count,
+        l.infrastructure_geometry,
         l.uploaded_at,
         p.id as project_id,
         p.name as project_name,
@@ -1596,54 +1942,17 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
     }
 
     if (!r) {
-      // Fallback: Check if areaId matches a project in projects table
-      const projRes = await query(`
-        SELECT * FROM projects
-        WHERE id = $1 OR LOWER(name) = LOWER($1)
-        LIMIT 1
-      `, [areaId]);
+      return res.status(404).json({
+        success: false,
+        error: `No published cadastral layout found for Area ID: ${areaId}`
+      });
+    }
 
-      if (projRes.rows.length > 0) {
-        const proj = projRes.rows[0];
-        r = {
-          layout_id: `LAYOUT-${proj.id}`,
-          layout_name: `${proj.name} Cadastral Layout`,
-          layout_status: 'Needs Verification',
-          original_pdf_url: '',
-          original_pdf_name: '',
-          file_size: '',
-          bounding_width: 800,
-          bounding_height: 600,
-          extracted_plots_count: 0,
-          uploaded_at: new Date().toISOString(),
-          project_id: proj.id,
-          project_name: proj.name,
-          project_address: proj.address || '',
-          project_description: proj.description || '',
-          total_plots_count: 0,
-          verified_plots_count: 0
-        };
-      } else {
-        // Fallback if project does not yet have an uploaded PDF layout
-        r = {
-          layout_id: areaId,
-          layout_name: `${areaId} Cadastral Layout`,
-          layout_status: 'Needs Verification',
-          original_pdf_url: '',
-          original_pdf_name: '',
-          file_size: '',
-          bounding_width: 800,
-          bounding_height: 600,
-          extracted_plots_count: 0,
-          uploaded_at: new Date().toISOString(),
-          project_id: areaId,
-          project_name: areaId,
-          project_address: '',
-          project_description: 'Cadastral layout area',
-          total_plots_count: 0,
-          verified_plots_count: 0
-        };
-      }
+    if (r.layout_status !== 'Published') {
+      return res.status(403).json({
+        success: false,
+        error: `Layout "${r.layout_name}" is currently unpublished (${r.layout_status}). Public client access is restricted.`
+      });
     }
 
     // 3. Fetch sibling layouts for this project/area for layout switching
@@ -1741,6 +2050,42 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
       bannerText: verificationNoticeMessage
     };
 
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    plots.forEach((p) => {
+      const coords = Array.isArray(p.polygonGeometry) ? p.polygonGeometry : [];
+      coords.forEach((pt) => {
+        if (Array.isArray(pt) && pt.length >= 2) {
+          const [x, y] = pt;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      });
+    });
+    const hasPlotCoords = isFinite(minX) && isFinite(maxX) && isFinite(minY) && isFinite(maxY);
+    const layoutBounds = hasPlotCoords
+      ? { minX: Math.floor(minX), maxX: Math.ceil(maxX), minY: Math.floor(minY), maxY: Math.ceil(maxY) }
+      : { minX: 0, maxX: Number(r.bounding_width || 800), minY: 0, maxY: Number(r.bounding_height || 600) };
+    const viewCenter = [
+      Math.round((layoutBounds.minX + layoutBounds.maxX) / 2),
+      Math.round((layoutBounds.minY + layoutBounds.maxY) / 2)
+    ];
+
+    const availablePlots = plots.filter((p) => p.status === 'Available').length;
+    const reservedPlots = plots.filter((p) => p.status === 'Reserved' || p.status === 'Booked').length;
+    const soldPlots = plots.filter((p) => p.status === 'Sold').length;
+    const netPlotAreaSqm = Math.round(plots.reduce((sum, p) => sum + (Number(p.calculatedAreaSqm) || Number(p.areaSqm) || (Number(p.area) / 10.7639) || 0), 0) * 100) / 100;
+    let infraGeom = r.infrastructure_geometry;
+    if (typeof infraGeom === 'string') {
+      try { infraGeom = JSON.parse(infraGeom); } catch (_) { infraGeom = {}; }
+    }
+    infraGeom = infraGeom || {};
+    const siteBoundary = infraGeom.siteBoundary || {};
+    const grossSiteAreaSqm = siteBoundary.calculatedAreaSqm ? Math.round(Number(siteBoundary.calculatedAreaSqm) * 100) / 100 : netPlotAreaSqm;
+    const infrastructureAreaSqm = Math.round(Math.max(0, grossSiteAreaSqm - netPlotAreaSqm) * 100) / 100;
+    const siteAreaSqm = netPlotAreaSqm;
+
     const area = {
       id: r.layout_id,
       layoutId: r.layout_id,
@@ -1754,14 +2099,22 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
       pdfUrl: r.original_pdf_url || '',
       pdfName: r.original_pdf_name || '',
       fileSize: r.file_size || '',
-      bounds: {
-        minX: 0,
-        maxX: Number(r.bounding_width || 800),
-        minY: 0,
-        maxY: Number(r.bounding_height || 600)
-      },
-      viewCenter: [Number(r.bounding_width || 800) / 2, Number(r.bounding_height || 600) / 2],
+      boundingWidth: layoutBounds.maxX,
+      boundingHeight: layoutBounds.maxY,
+      bounds: layoutBounds,
+      viewCenter,
       totalPlots,
+      availablePlots,
+      reservedPlots,
+      soldPlots,
+      siteAreaSqm,
+      grossSiteAreaSqm,
+      netPlotAreaSqm,
+      infrastructureAreaSqm,
+      viewport: {
+        bounds: [[layoutBounds.minX, layoutBounds.minY], [layoutBounds.maxX, layoutBounds.maxY]],
+        center: viewCenter
+      },
       verifiedPlotsCount,
       isVerified,
       isOngoing,
@@ -1775,6 +2128,10 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
       metadata: area, // Alias for client compatibility
       project: { id: area.projectId, name: area.name, address: area.address },
       plots,
+      siteAreaSqm,
+      grossSiteAreaSqm,
+      netPlotAreaSqm,
+      infrastructureAreaSqm,
       verification,
       notice,
       isVerified,
@@ -1827,6 +2184,20 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
     }
 
     const targetLayoutId = layoutRow ? layoutRow.id : (requestedLayoutId || areaId);
+
+    if (!layoutRow) {
+      return res.status(404).json({
+        success: false,
+        error: `No published cadastral layout found for Area ID: ${areaId}`
+      });
+    }
+
+    if (layoutRow.status !== 'Published') {
+      return res.status(403).json({
+        success: false,
+        error: `Layout "${layoutRow.name}" is currently unpublished (${layoutRow.status}). Public client access is restricted.`
+      });
+    }
 
     // 2. Fetch plots strictly for this layout to ensure zero cross-layout overlap
     const { rows } = await query(`
@@ -1994,7 +2365,7 @@ app.get('/api/client/plots/:plotId', async (req, res) => {
 // 6e. GET /api/client/published-layouts - Alias for Published Cadastral Layouts
 app.get('/api/client/published-layouts', async (req, res) => {
   try {
-    const { rows } = await query("SELECT * FROM layouts WHERE status = 'Published' OR status = 'Verified' ORDER BY uploaded_at DESC");
+    const { rows } = await query("SELECT * FROM layouts WHERE status = 'Published' ORDER BY uploaded_at DESC");
     res.json({
       success: true,
       count: rows.length,
@@ -2032,7 +2403,22 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
     }
 
     const layoutRow = layoutRes.rows.length > 0 ? layoutRes.rows[0] : null;
-    const targetLayoutId = layoutRow ? layoutRow.id : layoutId;
+
+    if (!layoutRow) {
+      return res.status(404).json({
+        success: false,
+        error: `Layout with ID "${layoutId}" not found.`
+      });
+    }
+
+    if (layoutRow.status !== 'Published') {
+      return res.status(403).json({
+        success: false,
+        error: `Layout "${layoutRow.name}" is currently unpublished (${layoutRow.status}). Public client access is restricted.`
+      });
+    }
+
+    const targetLayoutId = layoutRow.id;
 
     // Strictly fetch plots for this layout to prevent polygon overlap
     const { rows } = await query(
@@ -2126,13 +2512,13 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
 app.post('/api/client/bookings', async (req, res) => {
   try {
     const { plotId, customerName, customerPhone, customerEmail, bookingAmount } = req.body;
-    
+
     if (!plotId || !customerName || !customerPhone) {
       return res.status(400).json({ error: 'plotId, customerName, and customerPhone are required fields' });
     }
 
     const bookingId = `BOOK-${Date.now()}`;
-    
+
     // Update Plot Status to Booked in Neon DB
     const plotUpdate = await query(
       `UPDATE plots 
@@ -2173,6 +2559,13 @@ app.post('/api/client/bookings', async (req, res) => {
 app.put('/api/plots/:id/verify', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to verify plots. Provide Authorization header.'
+      });
+    }
+
     const { verificationStatus, valuationNotes, verifiedBy } = req.body;
 
     const plotRes = await query('SELECT * FROM plots WHERE id = $1', [id]);
@@ -2202,6 +2595,12 @@ app.put('/api/plots/:id/verify', async (req, res) => {
 
 // 10. GET & POST /api/projects & /api/areas - Projects / Areas Management
 async function handleCreateAreaOrProject(req, res) {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required.'
+    });
+  }
   try {
     const {
       name, title, areaName, projectName,
@@ -2308,39 +2707,23 @@ async function handleGetAreasOrProjects(req, res) {
         };
       });
 
-      if (mappedLayouts.length === 0) {
-        mappedLayouts.push({
-          id: proj.id,
-          layoutId: proj.id,
-          name: `${proj.name} Master Plan`,
-          layoutName: `${proj.name} Master Plan`,
-          status: 'Published',
-          pdfUrl: '',
-          pdfName: '',
-          fileSize: '',
-          boundingWidth: 800,
-          boundingHeight: 600,
-          plotCount: totalPlots
-        });
-      }
-
       return {
         id: proj.id,
         projectId: proj.id,
-        layoutId: mappedLayouts[0].id,
+        layoutId: mappedLayouts.length > 0 ? mappedLayouts[0].id : null,
         name: proj.name,
         title: proj.name,
         ownerName: proj.owner_name || '',
         address: proj.address || '',
         location: proj.address || '',
         description: proj.description || '',
-        status: 'Published',
-        pdfUrl: mappedLayouts[0].pdfUrl || '',
-        pdfName: mappedLayouts[0].pdfName || '',
-        fileSize: mappedLayouts[0].fileSize || '',
-        boundingWidth: mappedLayouts[0].boundingWidth || 800,
-        boundingHeight: mappedLayouts[0].boundingHeight || 600,
-        plotCount: totalPlots || mappedLayouts[0].plotCount || 0,
+        status: mappedLayouts.length > 0 ? mappedLayouts[0].status : 'Draft',
+        pdfUrl: mappedLayouts.length > 0 ? mappedLayouts[0].pdfUrl : '',
+        pdfName: mappedLayouts.length > 0 ? mappedLayouts[0].pdfName : '',
+        fileSize: mappedLayouts.length > 0 ? mappedLayouts[0].fileSize : '',
+        boundingWidth: mappedLayouts.length > 0 ? mappedLayouts[0].boundingWidth : 800,
+        boundingHeight: mappedLayouts.length > 0 ? mappedLayouts[0].boundingHeight : 600,
+        plotCount: totalPlots || (mappedLayouts.length > 0 ? mappedLayouts[0].plotCount : 0),
         layouts: mappedLayouts
       };
     });
@@ -2745,6 +3128,12 @@ app.get('/api/audit-logs', async (req, res) => {
 
 // 16. POST /api/plots - Admin Add New Plot
 app.post('/api/plots', async (req, res) => {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required.'
+    });
+  }
   try {
     const {
       id = `PLOT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -2793,6 +3182,13 @@ app.post('/api/plots', async (req, res) => {
 app.put('/api/plots/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to update plot details. Provide Authorization header.'
+      });
+    }
+
     const {
       plotNumber, project, area, unit, length, width, documentArea,
       pricePerSqFt, valuation, status, location, valuationNotes
@@ -2832,6 +3228,12 @@ app.put('/api/plots/:id', async (req, res) => {
 app.delete('/api/plots/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator authentication required to delete plots. Provide Authorization header.'
+      });
+    }
     await query('DELETE FROM plots WHERE id = $1', [id]);
     res.json({ success: true, message: `Plot ${id} deleted` });
   } catch (err) {
@@ -2843,7 +3245,7 @@ app.delete('/api/plots/:id', async (req, res) => {
 app.put('/api/bookings/:id/mark-sold', async (req, res) => {
   try {
     const { id } = req.params;
-    
+
     // Find booking
     const bkRes = await query('SELECT * FROM bookings WHERE id = $1 OR plot_id = $1', [id]);
     if (bkRes.rows.length === 0) {
@@ -2910,6 +3312,12 @@ app.put('/api/bookings/:id/cancel', async (req, res) => {
 
 // 21. PUT /api/projects/:id, PUT /api/areas/:id & DELETE /api/projects/:id, DELETE /api/areas/:id
 async function handleUpdateAreaOrProject(req, res) {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required.'
+    });
+  }
   try {
     const { id } = req.params;
     const { name, title, ownerName, owner_name, address, location, description, notes } = req.body || {};
@@ -2937,6 +3345,12 @@ async function handleUpdateAreaOrProject(req, res) {
 }
 
 async function handleDeleteAreaOrProject(req, res) {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator authentication required.'
+    });
+  }
   try {
     const { id } = req.params;
     await query('DELETE FROM projects WHERE id = $1', [id]);
@@ -2954,7 +3368,9 @@ app.delete('/api/projects/:id', handleDeleteAreaOrProject);
 app.delete('/api/areas/:id', handleDeleteAreaOrProject);
 
 // Serve Frontend Admin Panel Static Files (Integrated Full-Stack Mode)
-const distPath = path.join(__dirname, '..', 'dist');
+const distPath = fs.existsSync(path.join(__dirname, 'dist'))
+  ? path.join(__dirname, 'dist')
+  : path.join(__dirname, '..', 'dist');
 if (fs.existsSync(distPath)) {
   app.use(express.static(distPath));
   app.get('*', (req, res, next) => {
