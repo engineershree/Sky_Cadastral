@@ -233,7 +233,8 @@ function MainAppContent() {
   });
 
   const LIVE_API_BASE = 'https://sky-cadastral.onrender.com/api';
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api' : LIVE_API_BASE);
+  const isHostedOnRender = typeof window !== 'undefined' && window.location?.hostname?.endsWith('.onrender.com');
+  const API_BASE = import.meta.env.VITE_API_BASE_URL || ((import.meta.env.DEV || isHostedOnRender) ? '/api' : LIVE_API_BASE);
 
   // Live API Health Check
   const checkApiHealth = useCallback(async () => {
@@ -541,9 +542,14 @@ function MainAppContent() {
     }));
 
     try {
+      const savedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('admin_token') : null;
       const res = await fetch(`${API_BASE}/cadastral/save-verified-layout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(savedToken ? { 'Authorization': `Bearer ${savedToken}` } : {})
+        },
+        credentials: 'include',
         body: JSON.stringify({
           layoutId: targetLayoutId,
           projectId: targetProjectId,
@@ -593,6 +599,7 @@ function MainAppContent() {
       await fetch(`${API_BASE}/cadastral/save-verified-layout`, {
         method: 'POST',
         headers: authHeaders,
+        credentials: 'include',
         body: JSON.stringify({
           layoutId: activeCadastralMeta.layoutId,
           projectId: activeCadastralMeta.projectId,
@@ -614,6 +621,7 @@ function MainAppContent() {
       const res = await fetch(`${API_BASE}/cadastral/publish-layout`, {
         method: 'POST',
         headers: authHeaders,
+        credentials: 'include',
         body: JSON.stringify({
           layoutId: activeCadastralMeta.layoutId,
           override: true,

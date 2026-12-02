@@ -46,8 +46,9 @@ export default function LayoutUploadModal({ isOpen, onClose, onProcessCadastralP
 
   if (!isOpen) return null;
 
-  // Resolved API base URL (strictly local dev proxy or VITE_API_BASE_URL env override)
-  const API_BASE = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api' : 'https://sky-cadastral.onrender.com/api')).replace(/\/+$/, '');
+  // Resolved API base URL (same-origin on Render or local dev proxy, otherwise VITE_API_BASE_URL / Render live API)
+  const isHostedOnRender = typeof window !== 'undefined' && window.location?.hostname?.endsWith('.onrender.com');
+  const API_BASE = (import.meta.env.VITE_API_BASE_URL || ((import.meta.env.DEV || isHostedOnRender) ? '/api' : 'https://sky-cadastral.onrender.com/api')).replace(/\/+$/, '');
 
   const validateAndSelectFile = (selectedFile) => {
     setValidationError(null);
@@ -151,9 +152,14 @@ export default function LayoutUploadModal({ isOpen, onClose, onProcessCadastralP
 
         const resolvedLayoutName = layoutName.trim() || 'Pure JS Demarcation Plan 2026';
 
+        const savedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('admin_token') : null;
         const res = await fetch(`${API_BASE}/cadastral/generate-js-layout`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(savedToken ? { 'Authorization': `Bearer ${savedToken}` } : {})
+          },
+          credentials: 'include',
           body: JSON.stringify({
             layoutName: resolvedLayoutName,
             projectName: resolvedProjectName,
@@ -213,8 +219,11 @@ export default function LayoutUploadModal({ isOpen, onClose, onProcessCadastralP
         // Transition to parsing state as the upload payload streams
         setUploadPhase('parsing');
 
+        const savedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('admin_token') : null;
         const res = await fetch(`${API_BASE}/cadastral/parse-pdf`, {
           method: 'POST',
+          headers: savedToken ? { 'Authorization': `Bearer ${savedToken}` } : {},
+          credentials: 'include',
           body: formData
           // Note: Content-Type is omitted deliberately so browser sets multipart boundary
         });

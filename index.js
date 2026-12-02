@@ -24,7 +24,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-dotenv.config();
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -114,6 +114,11 @@ app.get('/api/health', async (req, res) => {
       database: 'Neon PostgreSQL Connected',
       databaseName: dbRes.rows[0].current_database,
       dbTimestamp: dbRes.rows[0].now,
+      authConfigured: Boolean(
+        (process.env.ADMIN_EMAIL || '').trim() &&
+        (process.env.ADMIN_PASSWORD || '').trim() &&
+        getAuthSecret()
+      ),
       counts: {
         layouts: Number(layoutCount.rows[0].count),
         plots: Number(plotCount.rows[0].count)
@@ -143,14 +148,20 @@ app.post('/api/auth/login', (req, res) => {
     });
   }
 
-  // Fail-closed administrator credential configuration check (no default/fallback credentials)
+  // Fail-closed administrator credential & signing secret check (no default/fallback credentials)
   const envAdminEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const envAdminPassword = (process.env.ADMIN_PASSWORD || '').trim();
+  const authSecret = getAuthSecret();
 
-  if (!envAdminEmail || !envAdminPassword) {
+  if (!envAdminEmail || !envAdminPassword || !authSecret) {
+    const missing = [];
+    if (!envAdminEmail) missing.push('ADMIN_EMAIL');
+    if (!envAdminPassword) missing.push('ADMIN_PASSWORD');
+    if (!authSecret) missing.push('JWT_SECRET');
+    console.error(`❌ [AUTH] Login rejected (500): Missing server environment variable(s): ${missing.join(', ')}`);
     return res.status(500).json({
       success: false,
-      error: 'Server authentication misconfigured: Administrator credentials not configured in environment.'
+      error: `Server authentication misconfigured: Missing environment variable(s) (${missing.join(', ')}). Configure them in your hosting Environment settings.`
     });
   }
 
@@ -3385,5 +3396,12 @@ app.listen(PORT, () => {
     console.log(`Connected to Neon DB: ${process.env.DATABASE_URL.split('@')[1] || 'Neon Postgres'}`);
   } else {
     console.log('Running in local DB / SQLite / In-Memory cache mode');
+  }
+  const missingAuthVars = [];
+  if (!(process.env.ADMIN_EMAIL || '').trim()) missingAuthVars.push('ADMIN_EMAIL');
+  if (!(process.env.ADMIN_PASSWORD || '').trim()) missingAuthVars.push('ADMIN_PASSWORD');
+  if (!getAuthSecret()) missingAuthVars.push('JWT_SECRET');
+  if (missingAuthVars.length > 0) {
+    console.warn(`⚠️ [AUTH CONFIG] Missing environment variable(s): ${missingAuthVars.join(', ')}. Admin login will fail closed (HTTP 500) until configured.`);
   }
 });

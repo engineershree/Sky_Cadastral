@@ -128,7 +128,8 @@ export function AppProvider({ children }) {
   });
 
   const LIVE_API_BASE = 'https://sky-cadastral.onrender.com/api';
-  const PRIMARY_API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api' : LIVE_API_BASE);
+  const isHostedOnRender = typeof window !== 'undefined' && window.location?.hostname?.endsWith('.onrender.com');
+  const PRIMARY_API_BASE = import.meta.env.VITE_API_BASE_URL || ((import.meta.env.DEV || isHostedOnRender) ? '/api' : LIVE_API_BASE);
   const API_BASE = PRIMARY_API_BASE;
 
   const safeApiFetch = async (endpoint, options = {}) => {
@@ -139,10 +140,16 @@ export function AppProvider({ children }) {
     }
     const finalOptions = { ...options, headers, credentials: 'include' };
 
-    // 1. Try PRIMARY_API_BASE
+    const isDevProxyUnavailable = (res) => {
+      if (!import.meta.env.DEV) return false;
+      const contentType = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+      return res.status >= 502 || (res.status === 500 && !contentType.includes('application/json'));
+    };
+
+    // 1. Try PRIMARY_API_BASE (preserve real 4xx/5xx API responses instead of masking them as 404)
     try {
       const res = await fetch(`${PRIMARY_API_BASE}${endpoint}`, finalOptions);
-      if (res.ok) return res;
+      if (res.ok || !isDevProxyUnavailable(res)) return res;
     } catch (e) {
       // Primary backend offline
     }
@@ -151,7 +158,7 @@ export function AppProvider({ children }) {
     if (import.meta.env.DEV && PRIMARY_API_BASE !== '/api') {
       try {
         const res = await fetch(`/api${endpoint}`, finalOptions);
-        if (res.ok) return res;
+        if (res.ok || !isDevProxyUnavailable(res)) return res;
       } catch (e) {
         // Dev proxy offline
       }
@@ -161,13 +168,13 @@ export function AppProvider({ children }) {
     if (import.meta.env.DEV) {
       try {
         const res = await fetch(`http://localhost:5000/api${endpoint}`, finalOptions);
-        if (res.ok) return res;
+        return res;
       } catch (e) {
         // Localhost offline
       }
     }
 
-    return { ok: false, status: 404, json: async () => ({}) };
+    return { ok: false, status: 503, json: async () => ({ success: false, error: 'Backend server unreachable. Please try again later.' }) };
   };
 
   useEffect(() => {
@@ -299,7 +306,7 @@ export function AppProvider({ children }) {
 
     try {
       // 1. Call Backend API to run Real PDF Extraction Engine & Save to Neon DB
-      const res = await fetch(`${API_BASE}/layouts/upload`, {
+      const res = await safeApiFetch('/layouts/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -960,7 +967,7 @@ export function AppProvider({ children }) {
     }
 
     try {
-      await fetch(`${API_BASE}/bookings/${booking ? booking.id : targetPlot.id}/mark-sold`, {
+      await safeApiFetch(`/bookings/${booking ? booking.id : targetPlot.id}/mark-sold`, {
         method: 'PUT'
       });
     } catch (err) {
@@ -986,7 +993,7 @@ export function AppProvider({ children }) {
     setBookings((prev) => prev.filter((b) => b.id !== bookingId));
 
     try {
-      await fetch(`${API_BASE}/bookings/${bookingId}/cancel`, {
+      await safeApiFetch(`/bookings/${bookingId}/cancel`, {
         method: 'PUT'
       });
     } catch (err) {
