@@ -188,12 +188,14 @@ app.post('/api/auth/login', (req, res) => {
       };
       const token = generateAdminToken(user);
 
-      // Set HttpOnly, Secure, SameSite=Strict cookie for browser sessions
+      // Set HttpOnly cookie for browser sessions (SameSite=None over HTTPS in production for cross-origin admin UI)
+      const isProd = process.env.NODE_ENV === 'production';
       res.cookie('admin_session', token, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'strict',
-        maxAge: 24 * 60 * 60 * 1000 // 24 hours
+        secure: isProd,
+        sameSite: isProd ? 'none' : 'lax',
+        maxAge: 24 * 60 * 60 * 1000, // 24 hours
+        path: '/'
       });
 
       return res.json({
@@ -237,11 +239,33 @@ app.post('/api/auth/login', (req, res) => {
   return res.status(401).json({ success: false, error: 'Invalid email or password' });
 });
 
+// GET /api/auth/session - Validate session state using HttpOnly cookie or Authorization header
+app.get('/api/auth/session', (req, res) => {
+  if (verifyAdminRequest(req)) {
+    return res.json({
+      success: true,
+      authenticated: true,
+      user: {
+        name: process.env.ADMIN_NAME || 'Akash Kamble',
+        role: 'Lead Land Surveyor & Valuer',
+        email: process.env.ADMIN_EMAIL || req.adminUser?.sub
+      }
+    });
+  }
+  return res.status(401).json({
+    success: false,
+    authenticated: false,
+    error: 'Unauthorized or session expired'
+  });
+});
+
 app.post('/api/auth/logout', (req, res) => {
+  const isProd = process.env.NODE_ENV === 'production';
   res.clearCookie('admin_session', {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict'
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/'
   });
   return res.json({ success: true, message: 'Logged out successfully' });
 });
