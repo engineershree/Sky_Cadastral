@@ -562,19 +562,21 @@ app.post('/api/layouts/upload', upload.single('pdfFile'), async (req, res) => {
     const fileSizeStr = req.file ? `${(req.file.size / (1024 * 1024)).toFixed(1)} MB` : '2.4 MB';
 
     // 2. Insert Layout Record into Neon DB
+    const normalizedInfra = normalizeInfrastructureGeometry(extractionResult.infrastructureGeometry);
     const layoutRes = await query(
-      `INSERT INTO layouts (id, project_id, project_name, name, status, original_pdf_url, original_pdf_name, file_size, extracted_plots_count, uploaded_at)
-       VALUES ($1, $2, $3, $4, 'Needs Verification', $5, $6, $7, $8, CURRENT_DATE) RETURNING *`,
-      [layoutId, projectId || 'AREA-001', projectName || 'Sky Cadastral Phase 1', name, `/docs/${pdfFileName}`, pdfFileName, fileSizeStr, extractionResult.extractedPlotsCount]
+      `INSERT INTO layouts (id, project_id, project_name, name, status, original_pdf_url, original_pdf_name, file_size, extracted_plots_count, infrastructure_geometry, uploaded_at)
+       VALUES ($1, $2, $3, $4, 'Needs Verification', $5, $6, $7, $8, $9, CURRENT_DATE) RETURNING *`,
+      [layoutId, projectId || 'AREA-001', projectName || 'Sky Cadastral Phase 1', name, `/docs/${pdfFileName}`, pdfFileName, fileSizeStr, extractionResult.extractedPlotsCount, JSON.stringify(normalizedInfra)]
     );
 
     // 3. Insert Extracted Plots into Neon DB
     const insertedPlots = [];
     for (const plotData of extractionResult.plots) {
       const plotId = `PLOT-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const closedGeom = ensureClosedPolygon(plotData.polygonGeometry || []);
       const plotRes = await query(
-        `INSERT INTO plots (id, plot_number, layout_id, project, area, unit, length, width, document_area, facing, facing_road_width, polygon_geometry, valuation, price_per_sqft, status, location, verification_status, valuation_notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING *`,
+        `INSERT INTO plots (id, plot_number, layout_id, project, area, unit, length, width, document_area, calculated_area_sqft, calculated_area_sqm, facing, facing_road_width, polygon_geometry, edge_dimensions, valuation, price_per_sqft, status, location, verification_status, valuation_notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING *`,
         [
           plotId,
           plotData.plotNumber,
@@ -585,9 +587,12 @@ app.post('/api/layouts/upload', upload.single('pdfFile'), async (req, res) => {
           plotData.length,
           plotData.width,
           plotData.documentArea,
+          plotData.calculatedAreaSqft || plotData.area,
+          plotData.calculatedAreaSqm || Math.round(((plotData.area || 0) / 10.7639) * 100) / 100,
           plotData.facing,
           plotData.facingRoadWidth,
-          JSON.stringify(plotData.polygonGeometry),
+          JSON.stringify(closedGeom),
+          JSON.stringify(plotData.edgeDimensions || []),
           plotData.valuation,
           plotData.pricePerSqFt,
           plotData.status,
@@ -779,13 +784,13 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
       });
     }
 
-    // Map extracted plots to exact schema structure required by frontend
-    const rawPlots = extractionResult.plots || extractionResult.matchedPlots || [];
+    // Map extracted plots to exact schema structure required by frontend (numeric [x, y] tuples)
+    const rawPlots = (extractionResult.plots || extractionResult.matchedPlots || [])
+      .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY');
     const formattedPlots = rawPlots.map((p, idx) => {
       const plotNum = String(p.plotNumber || p.plotId || p.id || idx + 1);
       const plotId = p.id || p.plotId || `PLOT-${plotNum}`;
 
-      // Normalize polygon geometry to [{"x": X, "y": Y}]
       let rawGeom = [];
       if (Array.isArray(p.polygonGeometry)) {
         rawGeom = p.polygonGeometry;
@@ -793,17 +798,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
         rawGeom = p.canonicalGeometry;
       }
 
-      const polygonPoints = rawGeom.map((pt) => {
-        if (Array.isArray(pt)) {
-          return { x: Math.round(Number(pt[0]) * 100) / 100 || 0, y: Math.round(Number(pt[1]) * 100) / 100 || 0 };
-        }
-        if (pt && typeof pt === 'object') {
-          return { x: Math.round(Number(pt.x) * 100) / 100 || 0, y: Math.round(Number(pt.y) * 100) / 100 || 0 };
-        }
-        return { x: 0, y: 0 };
-      });
-
-      const closedPolygon = ensureClosedPolygon(polygonPoints);
+      const closedPolygon = ensureClosedPolygon(rawGeom);
 
       const officialArea = Number(p.officialAreaSqm || p.officialArea || p.areaSqm || (Number(p.officialAreaSqft || p.area || 1400) / 10.7639).toFixed(1)) || 133.4;
       const officialAreaSqft = Number(p.officialAreaSqft || p.documentArea || p.area || (officialArea * 10.7639).toFixed(1)) || 1435.9;
@@ -812,8 +807,9 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
       return {
         id: plotId,
         plotNumber: plotNum,
-        entityType: p.entityType || (String(plotNum).toUpperCase().includes('OPEN SPACE') ? 'OPEN_SPACE' : 'PLOT'),
+        entityType: p.entityType || 'PLOT',
         polygonGeometry: closedPolygon,
+        coordinates: closedPolygon,
         rawCoordinates: rawGeom,
         edgeDimensions: p.edgeDimensions || [],
         officialArea: officialArea,
@@ -832,6 +828,8 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
         valuationNotes: p.valuationNotes || 'Verified cadastral vector geometry.'
       };
     });
+
+    const normalizedInfra = normalizeInfrastructureGeometry(extractionResult.infrastructureGeometry);
 
     const docName = uploadedFile?.originalname || extractionResult.forensicReport?.documentName || `${layoutName}.pdf`;
     const reportObj = extractionResult.forensicReport || {};
@@ -869,7 +867,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
       unmatchedPolygons: extractionResult.unmatchedPolygons || [],
       forensicReport: forensicReport,
       geoJsonFeatureCollection: extractionResult.geoJsonFeatureCollection,
-      infrastructureGeometry: extractionResult.infrastructureGeometry || { roads: [], openSpaces: [] },
+      infrastructureGeometry: normalizedInfra,
       bounds: extractionResult.bounds,
       viewCenter: extractionResult.viewCenter,
       diagnostics: extractionResult.diagnostics || {
@@ -885,32 +883,55 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
 });
 
 /**
- * Ensures vector polygon coordinates form a closed ring (first vertex === last vertex).
- * Supports both [x, y] tuples and {x, y} coordinate objects.
+ * Normalizes polygon coordinates to numeric [x, y] tuples and ensures ring closure (first === last).
  */
 function ensureClosedPolygon(coords) {
   if (!Array.isArray(coords) || coords.length === 0) return coords;
-  if (Array.isArray(coords[0])) {
-    if (coords.length >= 3) {
-      const first = coords[0];
-      const last = coords[coords.length - 1];
-      if (first[0] !== last[0] || first[1] !== last[1]) {
-        return [...coords, [first[0], first[1]]];
-      }
+  const tuples = coords.map((pt) => {
+    if (Array.isArray(pt) && pt.length >= 2) {
+      const x = Math.round(Number(pt[0]) * 100) / 100;
+      const y = Math.round(Number(pt[1]) * 100) / 100;
+      return [Number.isFinite(x) ? x : 0, Number.isFinite(y) ? y : 0];
     }
-    return coords;
-  }
-  if (coords[0] && typeof coords[0] === 'object' && 'x' in coords[0] && 'y' in coords[0]) {
-    if (coords.length >= 3) {
-      const first = coords[0];
-      const last = coords[coords.length - 1];
-      if (first.x !== last.x || first.y !== last.y) {
-        return [...coords, { x: first.x, y: first.y }];
-      }
+    if (pt && typeof pt === 'object' && 'x' in pt && 'y' in pt) {
+      const x = Math.round(Number(pt.x) * 100) / 100;
+      const y = Math.round(Number(pt.y) * 100) / 100;
+      return [Number.isFinite(x) ? x : 0, Number.isFinite(y) ? y : 0];
     }
-    return coords;
+    return [0, 0];
+  });
+  if (tuples.length >= 3) {
+    const first = tuples[0];
+    const last = tuples[tuples.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      return [...tuples, [first[0], first[1]]];
+    }
   }
-  return coords;
+  return tuples;
+}
+
+function normalizeInfrastructureGeometry(infra) {
+  let parsed = infra;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch (_) { parsed = {}; }
+  }
+  const src = (parsed && typeof parsed === 'object') ? parsed : {};
+  const normalizeItem = (item) => {
+    if (!item || typeof item !== 'object') return item;
+    const out = { ...item };
+    if (Array.isArray(item.coordinates)) {
+      out.coordinates = ensureClosedPolygon(item.coordinates);
+    }
+    if (Array.isArray(item.polygonGeometry)) {
+      out.polygonGeometry = ensureClosedPolygon(item.polygonGeometry);
+    }
+    return out;
+  };
+  return {
+    roads: Array.isArray(src.roads) ? src.roads.map(normalizeItem) : [],
+    openSpaces: Array.isArray(src.openSpaces) ? src.openSpaces.map(normalizeItem) : [],
+    ...(src.siteBoundary ? { siteBoundary: normalizeItem(src.siteBoundary) } : {})
+  };
 }
 
 // POST /api/cadastral/save-verified-layout - Save Verified Plots & Layout to Database
@@ -939,9 +960,9 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
 
     // Verify missing plot IDs, duplicate IDs, invalid geometry, geometry mismatches, area discrepancies, overlaps, and unverified plots
     const hasPlotAreaMismatch = Array.isArray(plots) && plots.some(
-      p => p.verificationStatus === 'Mismatch' || 
-           p.verificationStatus === 'Discrepancy' ||
-           (p.documentArea && p.officialAreaSqft && Math.abs(p.documentArea - p.officialAreaSqft) > (p.officialAreaSqft * 0.05))
+      p => p.verificationStatus === 'Mismatch' ||
+        p.verificationStatus === 'Discrepancy' ||
+        (p.documentArea && p.officialAreaSqft && Math.abs(p.documentArea - p.officialAreaSqft) > (p.officialAreaSqft * 0.05))
     );
 
     const hasInvalidGeometry = Array.isArray(plots) && plots.some(p => {
@@ -987,18 +1008,22 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
 
     if (client) await client.query('BEGIN');
 
-    const checkProj = await execSql('SELECT id FROM projects WHERE id = $1', [targetProjectId]);
+    const checkProj = await execSql('SELECT id, name FROM projects WHERE id = $1', [targetProjectId]);
+    let resolvedProjectName = projectName;
     if (checkProj.rows.length === 0) {
+      resolvedProjectName = projectName || 'Sky Cadastral Phase 1';
       try {
         await execSql(
           `INSERT INTO projects (id, name, owner_name, address, description)
            VALUES ($1, $2, 'Sky Cadastral Surveyor', 'Cadastral Sector', 'Cadastral Vector Area')
            ON CONFLICT (id) DO NOTHING`,
-          [targetProjectId, projectName || 'Golden City Vita Layout']
+          [targetProjectId, resolvedProjectName]
         );
       } catch (_) {
         targetProjectId = null;
       }
+    } else if (!resolvedProjectName) {
+      resolvedProjectName = checkProj.rows[0].name;
     }
 
     let calculatedWidth = 800;
@@ -1006,7 +1031,7 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
     if (Array.isArray(plots) && plots.length > 0) {
       let maxX = 0, maxY = 0;
       plots.forEach(p => {
-        const coords = p.polygonGeometry || p.coordinates || [];
+        const coords = ensureClosedPolygon(p.polygonGeometry || p.coordinates || []);
         if (Array.isArray(coords)) {
           coords.forEach(pt => {
             if (Array.isArray(pt)) {
@@ -1028,12 +1053,16 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       calculatedHeight = Math.ceil(forensicReport.pageDimensionsPt.height);
     }
 
+    const normalizedInfra = normalizeInfrastructureGeometry(infrastructureGeometry);
+
     // 1. Upsert Layout Record
     const layoutRes = await execSql(
       `INSERT INTO layouts (id, project_id, project_name, name, status, extracted_plots_count, infrastructure_geometry, bounding_width, bounding_height, uploaded_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_DATE)
        ON CONFLICT (id) DO UPDATE 
-       SET extracted_plots_count = EXCLUDED.extracted_plots_count,
+       SET project_id = EXCLUDED.project_id,
+           project_name = EXCLUDED.project_name,
+           extracted_plots_count = EXCLUDED.extracted_plots_count,
            infrastructure_geometry = EXCLUDED.infrastructure_geometry,
            bounding_width = EXCLUDED.bounding_width,
            bounding_height = EXCLUDED.bounding_height,
@@ -1042,11 +1071,11 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       [
         targetLayoutId,
         targetProjectId,
-        projectName || 'Golden City Vita Layout',
+        resolvedProjectName,
         name || 'Cadastral Plan',
         layoutStatus,
         (plots || []).length,
-        JSON.stringify(infrastructureGeometry || { roads: [], openSpaces: [] }),
+        JSON.stringify(normalizedInfra),
         calculatedWidth,
         calculatedHeight
       ]
@@ -1061,6 +1090,8 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       const plotNum = String(p.plotNumber || p.id || '').replace(/^plot\s*/i, '').trim();
       const plotDbId = `PLOT-${targetLayoutId}-${plotNum}`;
       const areaSqft = Number(p.officialAreaSqft || p.area || p.documentArea) || 1000;
+      const calcSqft = Number(p.calculatedAreaSqft || p.geometryAreaSqft || areaSqft) || areaSqft;
+      const calcSqm = Number(p.calculatedAreaSqm || (calcSqft / 10.7639).toFixed(2)) || Math.round((calcSqft / 10.7639) * 100) / 100;
       const len = Number(p.length) || (areaSqft > 0 ? Math.round(Math.sqrt(areaSqft * 1.6)) : 50);
       const wid = Number(p.width) || (areaSqft > 0 && len > 0 ? Math.round(areaSqft / len) : 30);
       const edgeDims = (p.edgeDimensions && p.edgeDimensions.length > 0) ? p.edgeDimensions : [
@@ -1070,29 +1101,34 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
         { side: 'West', length: len }
       ];
       let geom = p.polygonGeometry || p.coordinates || [];
+      if (typeof geom === 'string') {
+        try { geom = JSON.parse(geom); } catch (_) { geom = []; }
+      }
       geom = ensureClosedPolygon(geom);
 
       const plotRes = await execSql(
         `INSERT INTO plots (
            id, plot_number, layout_id, project, area, unit, length, width, 
-           document_area, facing, facing_road_width, polygon_geometry, 
+           document_area, calculated_area_sqft, calculated_area_sqm, facing, facing_road_width, polygon_geometry, 
            edge_dimensions, valuation, price_per_sqft, status, location, 
            verification_status, valuation_notes
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          RETURNING *`,
         [
           plotDbId,
           plotNum,
           targetLayoutId,
-          projectName || 'Cadastral Layout',
+          resolvedProjectName || 'Cadastral Layout',
           areaSqft,
           p.unit || 'sq.ft',
           len,
           wid,
           areaSqft,
+          calcSqft,
+          calcSqm,
           p.facing || 'North',
           p.facingRoadWidth || 40,
-          typeof geom === 'string' ? geom : JSON.stringify(geom),
+          JSON.stringify(geom),
           typeof edgeDims === 'string' ? edgeDims : JSON.stringify(edgeDims),
           p.valuation || Math.round(areaSqft * (Number(p.pricePerSqFt) || 2200)),
           p.pricePerSqFt || 2200,
@@ -1498,7 +1534,11 @@ app.get('/api/layouts/:id', async (req, res) => {
     if (rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Layout not found' });
     }
-    res.json({ success: true, layout: rows[0] });
+    const layoutObj = {
+      ...rows[0],
+      infrastructure_geometry: normalizeInfrastructureGeometry(rows[0].infrastructure_geometry)
+    };
+    res.json({ success: true, layout: layoutObj });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1550,6 +1590,8 @@ app.get('/api/plots', async (req, res) => {
       const edgeDims = typeof r.edge_dimensions === 'string' ? JSON.parse(r.edge_dimensions) : (r.edge_dimensions || []);
       const areaSqft = Number(r.area) || Number(r.document_area) || 0;
       const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+      const calcSqft = Number(r.calculated_area_sqft) || areaSqft;
+      const calcSqm = Number(r.calculated_area_sqm) || Math.round((calcSqft / 10.7639) * 100) / 100;
       let len = Number(r.length) || (areaSqft > 0 ? Math.round(Math.sqrt(areaSqft * 1.6)) : 50);
       let wid = Number(r.width) || (areaSqft > 0 && len > 0 ? Math.round(areaSqft / len) : 30);
 
@@ -1561,8 +1603,8 @@ app.get('/api/plots', async (req, res) => {
         area: areaSqft,
         officialAreaSqft: areaSqft,
         officialAreaSqm: areaSqm,
-        calculatedAreaSqft: areaSqft,
-        calculatedAreaSqm: areaSqm,
+        calculatedAreaSqft: calcSqft,
+        calculatedAreaSqm: calcSqm,
         documentArea: Number(r.document_area) || areaSqft,
         unit: r.unit || 'sq.ft',
         length: len,
@@ -1611,6 +1653,8 @@ app.get('/api/plots/:id', async (req, res) => {
     const edgeDims = typeof r.edge_dimensions === 'string' ? JSON.parse(r.edge_dimensions) : (r.edge_dimensions || []);
     const areaSqft = Number(r.area) || Number(r.document_area) || 0;
     const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+    const calcSqft = Number(r.calculated_area_sqft) || areaSqft;
+    const calcSqm = Number(r.calculated_area_sqm) || Math.round((calcSqft / 10.7639) * 100) / 100;
     let len = Number(r.length) || (areaSqft > 0 ? Math.round(Math.sqrt(areaSqft * 1.6)) : 50);
     let wid = Number(r.width) || (areaSqft > 0 && len > 0 ? Math.round(areaSqft / len) : 30);
 
@@ -1622,8 +1666,8 @@ app.get('/api/plots/:id', async (req, res) => {
       area: areaSqft,
       officialAreaSqft: areaSqft,
       officialAreaSqm: areaSqm,
-      calculatedAreaSqft: areaSqft,
-      calculatedAreaSqm: areaSqm,
+      calculatedAreaSqft: calcSqft,
+      calculatedAreaSqm: calcSqm,
       documentArea: Number(r.document_area) || areaSqft,
       unit: r.unit || 'sq.ft',
       length: len,
@@ -1957,6 +2001,7 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
           l.bounding_width,
           l.bounding_height,
           l.extracted_plots_count,
+          l.infrastructure_geometry,
           l.uploaded_at,
           p.id as project_id,
           p.name as project_name,
@@ -2003,7 +2048,7 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
     const plotsQuery = await query(`
       SELECT 
         p.id, p.plot_number, p.layout_id, p.project, p.area, p.unit, p.length, p.width,
-        p.document_area, p.facing, p.facing_road_width, p.polygon_geometry, p.edge_dimensions, p.valuation,
+        p.document_area, p.calculated_area_sqft, p.calculated_area_sqm, p.facing, p.facing_road_width, p.polygon_geometry, p.edge_dimensions, p.valuation,
         p.price_per_sqft, p.status, p.location, p.verification_status, p.valuation_notes
       FROM plots p
       WHERE p.layout_id = $1
@@ -2016,6 +2061,8 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
       let parsedEdges = typeof pr.edge_dimensions === 'string' ? JSON.parse(pr.edge_dimensions) : (pr.edge_dimensions || []);
       const areaSqft = Number(pr.area) || Number(pr.document_area) || 0;
       const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+      const calcSqft = Number(pr.calculated_area_sqft) || areaSqft;
+      const calcSqm = Number(pr.calculated_area_sqm) || Math.round((calcSqft / 10.7639) * 100) / 100;
       let len = Number(pr.length) || (areaSqft > 0 ? Math.round(Math.sqrt(areaSqft * 1.6)) : 50);
       let wid = Number(pr.width) || (areaSqft > 0 && len > 0 ? Math.round(areaSqft / len) : 30);
       const edgeDims = (parsedEdges && parsedEdges.length > 0) ? parsedEdges : [
@@ -2035,8 +2082,8 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
         area: areaSqft,
         officialAreaSqft: areaSqft,
         officialAreaSqm: areaSqm,
-        calculatedAreaSqft: areaSqft,
-        calculatedAreaSqm: areaSqm,
+        calculatedAreaSqft: calcSqft,
+        calculatedAreaSqm: calcSqm,
         unit: pr.unit || 'sq.ft',
         documentArea: Number(pr.document_area || areaSqft),
         facing: pr.facing || 'North',
@@ -2111,12 +2158,8 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
     const reservedPlots = plots.filter((p) => p.status === 'Reserved' || p.status === 'Booked').length;
     const soldPlots = plots.filter((p) => p.status === 'Sold').length;
     const netPlotAreaSqm = Math.round(plots.reduce((sum, p) => sum + (Number(p.calculatedAreaSqm) || Number(p.areaSqm) || (Number(p.area) / 10.7639) || 0), 0) * 100) / 100;
-    let infraGeom = r.infrastructure_geometry;
-    if (typeof infraGeom === 'string') {
-      try { infraGeom = JSON.parse(infraGeom); } catch (_) { infraGeom = {}; }
-    }
-    infraGeom = infraGeom || {};
-    const siteBoundary = infraGeom.siteBoundary || {};
+    const normalizedInfra = normalizeInfrastructureGeometry(r.infrastructure_geometry);
+    const siteBoundary = normalizedInfra.siteBoundary || {};
     const grossSiteAreaSqm = siteBoundary.calculatedAreaSqm ? Math.round(Number(siteBoundary.calculatedAreaSqm) * 100) / 100 : netPlotAreaSqm;
     const infrastructureAreaSqm = Math.round(Math.max(0, grossSiteAreaSqm - netPlotAreaSqm) * 100) / 100;
     const siteAreaSqm = netPlotAreaSqm;
@@ -2163,6 +2206,8 @@ app.get('/api/client/areas/:areaId', async (req, res) => {
       metadata: area, // Alias for client compatibility
       project: { id: area.projectId, name: area.name, address: area.address },
       plots,
+      infrastructureGeometry: normalizedInfra,
+      infrastructure_geometry: normalizedInfra,
       siteAreaSqm,
       grossSiteAreaSqm,
       netPlotAreaSqm,
@@ -2199,7 +2244,7 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
     // 1. Resolve Target Layout (Direct match on layout id first, then project/area match)
     let layoutRow = null;
     const directLayoutRes = await query(`
-      SELECT id, status, name, project_name FROM layouts
+      SELECT id, status, name, project_name, infrastructure_geometry FROM layouts
       WHERE id = $1
       LIMIT 1
     `, [requestedLayoutId || areaId]);
@@ -2208,7 +2253,7 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
       layoutRow = directLayoutRes.rows[0];
     } else {
       const projLayoutRes = await query(`
-        SELECT id, status, name, project_name FROM layouts
+        SELECT id, status, name, project_name, infrastructure_geometry FROM layouts
         WHERE project_id = $1 OR LOWER(project_name) = LOWER($1) OR LOWER(name) = LOWER($1)
         ORDER BY (status = 'Published') DESC, (status = 'Verified') DESC, created_at DESC
         LIMIT 1
@@ -2238,7 +2283,7 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
     const { rows } = await query(`
       SELECT 
         p.id, p.plot_number, p.layout_id, p.project, p.area, p.unit, p.length, p.width,
-        p.document_area, p.facing, p.facing_road_width, p.polygon_geometry, p.edge_dimensions, p.valuation,
+        p.document_area, p.calculated_area_sqft, p.calculated_area_sqm, p.facing, p.facing_road_width, p.polygon_geometry, p.edge_dimensions, p.valuation,
         p.price_per_sqft, p.status, p.location, p.verification_status, p.valuation_notes
       FROM plots p
       WHERE p.layout_id = $1
@@ -2249,6 +2294,10 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
       let parsedGeom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
       parsedGeom = ensureClosedPolygon(parsedGeom);
       let parsedEdges = typeof r.edge_dimensions === 'string' ? JSON.parse(r.edge_dimensions) : (r.edge_dimensions || []);
+      const areaSqft = Number(r.area || 0);
+      const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+      const calcSqft = Number(r.calculated_area_sqft) || areaSqft;
+      const calcSqm = Number(r.calculated_area_sqm) || Math.round((calcSqft / 10.7639) * 100) / 100;
 
       return {
         id: r.id,
@@ -2257,7 +2306,11 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
         project: r.project,
         length: Number(r.length || 0),
         width: Number(r.width || 0),
-        area: Number(r.area || 0),
+        area: areaSqft,
+        officialAreaSqft: areaSqft,
+        officialAreaSqm: areaSqm,
+        calculatedAreaSqft: calcSqft,
+        calculatedAreaSqm: calcSqm,
         unit: r.unit || 'sq.ft',
         documentArea: Number(r.document_area || r.area || 0),
         facing: r.facing || 'East',
@@ -2307,11 +2360,15 @@ app.get('/api/client/areas/:areaId/plots', async (req, res) => {
       bannerText: verificationNoticeMessage
     };
 
+    const normalizedInfra = normalizeInfrastructureGeometry(layoutRow.infrastructure_geometry);
+
     res.json({
       success: true,
       areaId,
       totalPlots,
       plots: clientPlots,
+      infrastructureGeometry: normalizedInfra,
+      infrastructure_geometry: normalizedInfra,
       verification,
       notice,
       isVerified,
@@ -2363,7 +2420,8 @@ app.get('/api/client/plots/:plotId', async (req, res) => {
     }
 
     const r = rows[0];
-    const parsedGeom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
+    let parsedGeom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
+    parsedGeom = ensureClosedPolygon(parsedGeom);
     const plot = {
       id: r.id,
       plotNumber: r.plot_number,
@@ -2423,14 +2481,14 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
 
     // Check layout status
     let layoutRes = await query(`
-      SELECT id, status, name, project_name FROM layouts
+      SELECT id, status, name, project_name, infrastructure_geometry FROM layouts
       WHERE id = $1
       LIMIT 1
     `, [layoutId]);
 
     if (layoutRes.rows.length === 0) {
       layoutRes = await query(`
-        SELECT id, status, name, project_name FROM layouts
+        SELECT id, status, name, project_name, infrastructure_geometry FROM layouts
         WHERE project_id = $1 OR LOWER(project_name) = LOWER($1) OR LOWER(name) = LOWER($1)
         ORDER BY (status = 'Published') DESC, (status = 'Verified') DESC, created_at DESC
         LIMIT 1
@@ -2457,7 +2515,7 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
 
     // Strictly fetch plots for this layout to prevent polygon overlap
     const { rows } = await query(
-      `SELECT id, plot_number, layout_id, project, area, unit, length, width, document_area, facing, facing_road_width, polygon_geometry, edge_dimensions, valuation, price_per_sqft, status, location, verification_status, valuation_notes
+      `SELECT id, plot_number, layout_id, project, area, unit, length, width, document_area, calculated_area_sqft, calculated_area_sqm, facing, facing_road_width, polygon_geometry, edge_dimensions, valuation, price_per_sqft, status, location, verification_status, valuation_notes
        FROM plots 
        WHERE layout_id = $1
        ORDER BY plot_number ASC`,
@@ -2468,6 +2526,10 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
       let parsedGeom = typeof r.polygon_geometry === 'string' ? JSON.parse(r.polygon_geometry) : r.polygon_geometry;
       parsedGeom = ensureClosedPolygon(parsedGeom);
       let parsedEdges = typeof r.edge_dimensions === 'string' ? JSON.parse(r.edge_dimensions) : (r.edge_dimensions || []);
+      const areaSqft = Number(r.area || 0);
+      const areaSqm = Math.round((areaSqft / 10.7639) * 100) / 100;
+      const calcSqft = Number(r.calculated_area_sqft) || areaSqft;
+      const calcSqm = Number(r.calculated_area_sqm) || Math.round((calcSqft / 10.7639) * 100) / 100;
 
       return {
         id: r.id,
@@ -2476,7 +2538,11 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
         project: r.project,
         length: Number(r.length || 0),
         width: Number(r.width || 0),
-        area: Number(r.area || 0),
+        area: areaSqft,
+        officialAreaSqft: areaSqft,
+        officialAreaSqm: areaSqm,
+        calculatedAreaSqft: calcSqft,
+        calculatedAreaSqm: calcSqm,
         unit: r.unit || 'sq.ft',
         documentArea: Number(r.document_area || r.area || 0),
         facing: r.facing || 'East',
@@ -2526,11 +2592,15 @@ app.get('/api/client/layouts/:layoutId/plots', async (req, res) => {
       bannerText: verificationNoticeMessage
     };
 
+    const normalizedInfra = normalizeInfrastructureGeometry(layoutRow.infrastructure_geometry);
+
     res.json({
       success: true,
       layoutId,
       totalPlots,
       plots: clientPlots,
+      infrastructureGeometry: normalizedInfra,
+      infrastructure_geometry: normalizedInfra,
       verification,
       notice,
       isVerified,

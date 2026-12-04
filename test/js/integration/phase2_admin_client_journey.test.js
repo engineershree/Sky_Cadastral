@@ -43,7 +43,7 @@ before(async () => {
         ready = true;
         break;
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   assert.ok(ready, `Server failed to start on port ${TEST_PORT}`);
@@ -54,7 +54,7 @@ after(async () => {
     await query('DELETE FROM plots WHERE layout_id = $1', [TEST_LAYOUT_ID]);
     await query('DELETE FROM layouts WHERE id = $1', [TEST_LAYOUT_ID]);
     await query('DELETE FROM projects WHERE id = $1', [TEST_PROJECT_ID]);
-  } catch (_) {}
+  } catch (_) { }
 
   if (serverProcess) {
     serverProcess.kill();
@@ -98,14 +98,14 @@ test('Phase 2: Complete Admin-to-Client User Journey (Steps 1 to 23)', async () 
   assert.strictEqual(parseJson.success, true, 'Step 3: Parse response must be success');
 
   // -------------------------------------------------------------
-  // Step 4: Verify Feature Count (78 items: 76 plots + 2 open spaces)
+  // Step 4: Verify Feature Count (76 parcel plots + openSpaces in infrastructureGeometry)
   // -------------------------------------------------------------
   const extractedPlots = parseJson.plots;
-  assert.strictEqual(extractedPlots.length, 78, 'Step 4: Exactly 78 features must be extracted');
+  assert.strictEqual(extractedPlots.length, 76, 'Step 4: Exactly 76 parcel plots must be extracted');
   const parcels = extractedPlots.filter(p => p.entityType === 'PLOT');
-  const openSpaces = extractedPlots.filter(p => p.entityType === 'OPEN_SPACE');
   assert.strictEqual(parcels.length, 76, '76 parcels');
-  assert.strictEqual(openSpaces.length, 2, '2 open spaces');
+  assert.ok(parseJson.infrastructureGeometry?.openSpaces?.length >= 2, 'Open spaces separated into infrastructureGeometry.openSpaces');
+  assert.ok(parseJson.infrastructureGeometry?.roads?.length >= 1, 'Roads separated into infrastructureGeometry.roads');
 
   // -------------------------------------------------------------
   // Step 5: Verify PostgreSQL Persistence
@@ -132,7 +132,7 @@ test('Phase 2: Complete Admin-to-Client User Journey (Steps 1 to 23)', async () 
   assert.strictEqual(saveRes.status, 200, 'Step 5: save-verified-layout must return 200');
   const saveJson = await saveRes.json();
   assert.strictEqual(saveJson.success, true);
-  assert.strictEqual(saveJson.savedPlotsCount, 78);
+  assert.strictEqual(saveJson.savedPlotsCount, 76);
 
   // -------------------------------------------------------------
   // Step 6: Inspect Layout in Admin Panel
@@ -141,7 +141,7 @@ test('Phase 2: Complete Admin-to-Client User Journey (Steps 1 to 23)', async () 
   assert.strictEqual(layoutRes.status, 200, 'Step 6: Admin layout fetch must return 200');
   const layoutJson = await layoutRes.json();
   assert.strictEqual(layoutJson.layout.id, TEST_LAYOUT_ID);
-  assert.strictEqual(layoutJson.layout.extracted_plots_count, 78);
+  assert.strictEqual(layoutJson.layout.extracted_plots_count, 76);
 
   // -------------------------------------------------------------
   // Step 7: Inspect Individual Plot Details
@@ -287,21 +287,18 @@ test('Phase 2: Complete Admin-to-Client User Journey (Steps 1 to 23)', async () 
   const clientPlotsRes = await fetch(`${BASE_URL}/api/client/areas/${TEST_LAYOUT_ID}/plots`);
   assert.strictEqual(clientPlotsRes.status, 200, 'Step 18: Client plots fetch must return 200');
   const clientPlotsJson = await clientPlotsRes.json();
-  assert.strictEqual(clientPlotsJson.plots.length, 78, 'Step 18: All 78 plots returned to client');
+  assert.strictEqual(clientPlotsJson.plots.length, 76, 'Step 18: All 76 parcel plots returned to client');
 
-  // Verify closed polygon geometry invariant on all client plots
+  // Verify closed tuple polygon geometry invariant on all client plots
   clientPlotsJson.plots.forEach((p) => {
     const coords = p.polygonGeometry;
     assert.ok(Array.isArray(coords), 'Geometry must be array');
     assert.ok(coords.length >= 4, 'Must have >= 4 points');
     const first = coords[0];
     const last = coords[coords.length - 1];
-    const firstX = Array.isArray(first) ? first[0] : first.x;
-    const firstY = Array.isArray(first) ? first[1] : first.y;
-    const lastX = Array.isArray(last) ? last[0] : last.x;
-    const lastY = Array.isArray(last) ? last[1] : last.y;
-    assert.strictEqual(firstX, lastX, `X ring closure failed on plot ${p.plotNumber}`);
-    assert.strictEqual(firstY, lastY, `Y ring closure failed on plot ${p.plotNumber}`);
+    assert.ok(Array.isArray(first) && Array.isArray(last), `Coordinates must be [x, y] tuples on plot ${p.plotNumber}`);
+    assert.strictEqual(first[0], last[0], `X ring closure failed on plot ${p.plotNumber}`);
+    assert.strictEqual(first[1], last[1], `Y ring closure failed on plot ${p.plotNumber}`);
   });
 
   // -------------------------------------------------------------
@@ -309,11 +306,12 @@ test('Phase 2: Complete Admin-to-Client User Journey (Steps 1 to 23)', async () 
   // -------------------------------------------------------------
   const refreshClientArea = await fetch(`${BASE_URL}/api/client/areas/${TEST_LAYOUT_ID}`);
   const refreshedAreaJson = await refreshClientArea.json();
-  assert.strictEqual(refreshedAreaJson.area.totalPlots, 78);
-  assert.strictEqual(refreshedAreaJson.area.grossSiteAreaSqm, 103961.38, 'Gross site area envelope');
+  assert.strictEqual(refreshedAreaJson.area.totalPlots, 76);
+  const expectedGrossSiteArea = Math.round(Number(parseJson.infrastructureGeometry.siteBoundary.calculatedAreaSqm) * 100) / 100;
+  assert.strictEqual(refreshedAreaJson.area.grossSiteAreaSqm, expectedGrossSiteArea, 'Gross site area envelope');
   const expectedNetPlotArea = Math.round(clientPlotsJson.plots.reduce((sum, p) => sum + (Number(p.calculatedAreaSqm) || Number(p.areaSqm) || (Number(p.area) / 10.7639) || 0), 0) * 100) / 100;
   assert.strictEqual(refreshedAreaJson.area.netPlotAreaSqm, expectedNetPlotArea, 'Net plot area sum reflects exact persisted plot modifications');
-  assert.strictEqual(refreshedAreaJson.area.infrastructureAreaSqm, Math.round((103961.38 - expectedNetPlotArea) * 100) / 100, 'Infrastructure area reflects Gross - Net');
+  assert.strictEqual(refreshedAreaJson.area.infrastructureAreaSqm, Math.round((expectedGrossSiteArea - expectedNetPlotArea) * 100) / 100, 'Infrastructure area reflects Gross - Net');
   assert.ok(refreshedAreaJson.area.bounds, 'Viewport bounds must be present');
   assert.ok(refreshedAreaJson.area.viewCenter, 'Viewport center must be present');
 

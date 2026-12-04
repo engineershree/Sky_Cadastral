@@ -14,7 +14,7 @@ async function runSeed() {
   }
 
   console.log('Connecting to Neon PostgreSQL Database...');
-  
+
   try {
     // 1. Run Schema Creation
     const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf-8');
@@ -152,11 +152,13 @@ async function runSeed() {
         original_pdf_url: '/docs/GOLDEN_CITY_FINAL_PLAN.pdf',
         original_pdf_name: 'GOLDEN_CITY_FINAL_PLAN.pdf',
         file_size: '810 KB',
-        bounding_width: 1200,
-        bounding_height: 900,
+        bounding_width: 1684,
+        bounding_height: 1191,
         uploaded_at: '2026-10-03',
-        extracted_plots_count: 78,
-        infrastructure_geometry: JSON.stringify({ roads: [], openSpaces: [] })
+        extracted_plots_count: 76,
+        infrastructure_geometry: fs.existsSync(path.join(__dirname, 'scratch', 'golden_infrastructure.json'))
+          ? fs.readFileSync(path.join(__dirname, 'scratch', 'golden_infrastructure.json'), 'utf-8')
+          : JSON.stringify({ roads: [], openSpaces: [] })
       }
     ];
 
@@ -789,20 +791,20 @@ async function runSeed() {
     }
     console.log(`✅ Seeded ${commercialPlots.length} clean plots for LAYOUT-002.`);
 
-    // 5c. Seed Golden City 78 Verified Plots
+    // 5c. Seed Golden City 76 Verified Plots
     const goldenJsonPath = path.join(__dirname, 'scratch', 'golden_plots.json');
     if (fs.existsSync(goldenJsonPath)) {
-      console.log('Seeding 78 verified plots for Golden City Vita layout...');
+      console.log('Seeding 76 verified plots for Golden City Vita layout...');
       const goldenPlots = JSON.parse(fs.readFileSync(goldenJsonPath, 'utf-8'));
       for (const p of goldenPlots) {
         await pool.query(
           `INSERT INTO plots (
              id, plot_number, layout_id, project, area, unit, length, width,
-             document_area, facing, facing_road_width, polygon_geometry,
+             document_area, calculated_area_sqft, calculated_area_sqm, facing, facing_road_width, polygon_geometry,
              edge_dimensions, valuation, price_per_sqft, status, location,
              customer_name, customer_phone, verified_by, verified_at,
              verification_status, valuation_notes
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)`,
           [
             p.id,
             p.plot_number,
@@ -813,6 +815,8 @@ async function runSeed() {
             p.length,
             p.width,
             p.document_area || p.area,
+            p.calculated_area_sqft || p.area,
+            p.calculated_area_sqm || Math.round(((p.area || 0) / 10.7639) * 100) / 100,
             p.facing || 'East',
             p.facing_road_width || 30,
             typeof p.polygon_geometry === 'string' ? p.polygon_geometry : JSON.stringify(p.polygon_geometry),
@@ -825,7 +829,7 @@ async function runSeed() {
             p.customer_phone || '',
             p.verified_by || 'Akash Kamble',
             p.verified_at || '2026-10-03',
-            'VERIFIED',
+            'Verified',
             p.valuation_notes || 'Verified plot boundaries from Sanctioned Cadastral Master Plan'
           ]
         );
@@ -1094,7 +1098,7 @@ async function runSeed() {
     console.log('  • 4 Active Bookings');
     console.log('  • 6 Revenue Transactions & 5 Expenses');
     console.log('  • Daily Diary & Letterhead Configuration');
-    
+
     process.exit(0);
   } catch (err) {
     console.error('❌ Error seeding Database:', err);

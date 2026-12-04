@@ -181,3 +181,28 @@ class TestPolygonGeometryAndFiltering:
         assert p.equals(p_reconstructed)
         assert p.area == p_reconstructed.area
         assert p.bounds == p_reconstructed.bounds
+
+    def test_circular_callout_bubble_filtered_for_enclosing_parcel(self):
+        """
+        A small circular callout ring drawn around a plot label inside a larger
+        parcel boundary must be filtered out so the enclosing parcel polygon is extracted.
+        """
+        temp_dir = tempfile.gettempdir()
+        pdf_path = os.path.join(temp_dir, "callout_bubble_test.pdf")
+        doc = pymupdf.open()
+        page = doc.new_page(width=400, height=400)
+
+        # Outer rectangular parcel: 120 x 80 = 9600 pt^2
+        page.draw_rect(pymupdf.Rect(100, 100, 220, 180), color=(0, 0, 1), width=1.0)
+        # Small circular callout ring (r=9, bbox 18x18) around plot label at center (160, 140)
+        page.draw_circle(pymupdf.Point(160, 140), 9.0, color=(0, 0, 1), width=0.72)
+        page.insert_text(pymupdf.Point(155, 143), "12", fontsize=10)
+        doc.save(pdf_path)
+        doc.close()
+
+        res = cadastral_extractor.parse_cadastral_pdf(pdf_path)
+        plots = {p["plotNumber"]: p for p in res["matchedPlots"]}
+        assert "12" in plots
+        poly = Polygon(plots["12"]["polygonGeometry"])
+        assert poly.is_valid
+        assert abs(poly.area - 9600.0) < 20.0, f"Expected parcel area ~9600, got {poly.area}"

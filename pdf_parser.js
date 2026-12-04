@@ -16,7 +16,7 @@ try {
   if (!fs.existsSync(SECURE_TEMP_DIR)) {
     fs.mkdirSync(SECURE_TEMP_DIR, { recursive: true, mode: 0o700 });
   }
-} catch (_) {}
+} catch (_) { }
 
 /**
  * Validates that a buffer has a valid PDF magic header (%PDF-)
@@ -47,10 +47,10 @@ function reapStaleTempFiles() {
           if (now - stats.mtimeMs > 10 * 60 * 1000) {
             fs.unlinkSync(fullPath);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 // Run reaper on load
@@ -131,7 +131,7 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
 
   const cleanup = () => {
     if (tempFilePath && fs.existsSync(tempFilePath)) {
-      try { fs.unlinkSync(tempFilePath); } catch (_) {}
+      try { fs.unlinkSync(tempFilePath); } catch (_) { }
     }
   };
 
@@ -159,37 +159,39 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
           if (jsonResult.error) {
             return reject(new Error(`Cadastral Extractor Error: ${jsonResult.error}`));
           }
-        
-          // Map Python result to backend schema plots format
-          const plots = (jsonResult.matchedPlots || []).map((p, idx) => ({
-            plotId: p.plotId,
-            plotNumber: p.plotNumber,
-            entityType: p.entityType || (p.plotNumber?.startsWith('OPEN SPACE') ? 'OPEN_SPACE' : (p.plotNumber === 'SITE_BOUNDARY' ? 'SITE_BOUNDARY' : 'PLOT')),
-            area: p.officialAreaSqft || p.calculatedAreaSqft,
-            documentArea: p.officialAreaSqft,
-            calculatedAreaSqft: p.calculatedAreaSqft,
-            officialAreaSqft: p.officialAreaSqft,
-            calculatedAreaSqm: p.calculatedAreaSqm,
-            officialAreaSqm: p.officialAreaSqm,
-            areaDifferenceSqm: p.areaDifferenceSqm,
-            unit: 'sq.ft',
-            length: p.length || 50,
-            width: p.width || 30,
-            edgeDimensions: p.edgeDimensions || [],
-            facing: p.facing || 'East',
-            facingRoadWidth: p.facingRoadWidth || 30,
-            polygonGeometry: p.polygonGeometry,
-            canonicalGeometry: p.canonicalGeometry,
-            pricePerSqFt: 2200 + (idx % 5) * 100,
-            valuation: Math.round((p.officialAreaSqft || p.calculatedAreaSqft) * (2200 + (idx % 5) * 100)),
-            status: p.entityType === 'PLOT' ? 'Available' : 'Reserved',
-            sourcePdfPage: p.sourcePdfPage || 1,
-            labelCenter: p.labelCenter || [0, 0],
-            verificationStatus: p.verificationStatus,
-            valuationNotes: p.verificationStatus === 'VERIFIED'
-              ? 'Verified cadastral vector geometry matched against official table area.'
-              : `Geometry area mismatch: calculated ${p.calculatedAreaSqm} sqm vs official table ${p.officialAreaSqm} sqm.`
-          }));
+
+          // Map Python result to backend schema plots format (parcel plots only; openSpaces live in infrastructureGeometry)
+          const plots = (jsonResult.matchedPlots || [])
+            .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY')
+            .map((p, idx) => ({
+              plotId: p.plotId,
+              plotNumber: p.plotNumber,
+              entityType: p.entityType || 'PLOT',
+              area: p.officialAreaSqft || p.calculatedAreaSqft,
+              documentArea: p.officialAreaSqft,
+              calculatedAreaSqft: p.calculatedAreaSqft,
+              officialAreaSqft: p.officialAreaSqft,
+              calculatedAreaSqm: p.calculatedAreaSqm,
+              officialAreaSqm: p.officialAreaSqm,
+              areaDifferenceSqm: p.areaDifferenceSqm,
+              unit: 'sq.ft',
+              length: p.length || 50,
+              width: p.width || 30,
+              edgeDimensions: p.edgeDimensions || [],
+              facing: p.facing || 'East',
+              facingRoadWidth: p.facingRoadWidth || 30,
+              polygonGeometry: p.polygonGeometry,
+              canonicalGeometry: p.canonicalGeometry,
+              pricePerSqFt: 2200 + (idx % 5) * 100,
+              valuation: Math.round((p.officialAreaSqft || p.calculatedAreaSqft) * (2200 + (idx % 5) * 100)),
+              status: 'Available',
+              sourcePdfPage: p.sourcePdfPage || 1,
+              labelCenter: p.labelCenter || [0, 0],
+              verificationStatus: p.verificationStatus,
+              valuationNotes: p.verificationStatus === 'VERIFIED'
+                ? 'Verified cadastral vector geometry matched against official table area.'
+                : `Geometry area mismatch: calculated ${p.calculatedAreaSqm} sqm vs official table ${p.officialAreaSqm} sqm.`
+            }));
 
           // Compute layout bounds from extracted plot geometries
           let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;

@@ -23,10 +23,16 @@ pool.on('error', (err) => {
   console.error('❌ [POSTGRES POOL ERROR] Unexpected idle client error:', err.message);
 });
 
-// Ensure edge_dimensions column exists in plots table when connected
+// Ensure edge_dimensions and calculated area columns exist in plots table when connected
 if (connectionString) {
   pool.query("ALTER TABLE plots ADD COLUMN IF NOT EXISTS edge_dimensions JSONB DEFAULT '[]'::jsonb").catch((err) => {
     console.warn('⚠️ [DB] Warning adding edge_dimensions column:', err.message);
+  });
+  pool.query("ALTER TABLE plots ADD COLUMN IF NOT EXISTS calculated_area_sqft NUMERIC(12, 2)").catch((err) => {
+    console.warn('⚠️ [DB] Warning adding calculated_area_sqft column:', err.message);
+  });
+  pool.query("ALTER TABLE plots ADD COLUMN IF NOT EXISTS calculated_area_sqm NUMERIC(12, 2)").catch((err) => {
+    console.warn('⚠️ [DB] Warning adding calculated_area_sqm column:', err.message);
   });
 }
 

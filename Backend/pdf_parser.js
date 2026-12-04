@@ -160,11 +160,13 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
             return reject(new Error(`Cadastral Extractor Error: ${jsonResult.error}`));
           }
         
-          // Map Python result to backend schema plots format
-          const plots = (jsonResult.matchedPlots || []).map((p, idx) => ({
+          // Map Python result to backend schema plots format (parcel plots only; openSpaces live in infrastructureGeometry)
+          const plots = (jsonResult.matchedPlots || [])
+            .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY')
+            .map((p, idx) => ({
             plotId: p.plotId,
             plotNumber: p.plotNumber,
-            entityType: p.entityType || (p.plotNumber?.startsWith('OPEN SPACE') ? 'OPEN_SPACE' : (p.plotNumber === 'SITE_BOUNDARY' ? 'SITE_BOUNDARY' : 'PLOT')),
+            entityType: p.entityType || 'PLOT',
             area: p.officialAreaSqft || p.calculatedAreaSqft,
             documentArea: p.officialAreaSqft,
             calculatedAreaSqft: p.calculatedAreaSqft,
@@ -182,7 +184,7 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
             canonicalGeometry: p.canonicalGeometry,
             pricePerSqFt: 2200 + (idx % 5) * 100,
             valuation: Math.round((p.officialAreaSqft || p.calculatedAreaSqft) * (2200 + (idx % 5) * 100)),
-            status: p.entityType === 'PLOT' ? 'Available' : 'Reserved',
+            status: 'Available',
             sourcePdfPage: p.sourcePdfPage || 1,
             labelCenter: p.labelCenter || [0, 0],
             verificationStatus: p.verificationStatus,

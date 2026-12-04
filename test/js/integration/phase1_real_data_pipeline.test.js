@@ -35,7 +35,7 @@ before(async () => {
         ready = true;
         break;
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   assert.ok(ready, `Server failed to start on port ${TEST_PORT}`);
@@ -47,7 +47,7 @@ after(async () => {
     await query('DELETE FROM plots WHERE layout_id = $1', [TEST_LAYOUT_ID]);
     await query('DELETE FROM layouts WHERE id = $1', [TEST_LAYOUT_ID]);
     await query('DELETE FROM projects WHERE id = $1', [TEST_PROJECT_ID]);
-  } catch (_) {}
+  } catch (_) { }
 
   if (serverProcess && !serverProcess.killed) {
     serverProcess.kill('SIGTERM');
@@ -195,7 +195,9 @@ test('Integration Phase 1: End-to-End Real Data PDF Pipeline (Steps A - J)', asy
     assert.strictEqual(cp.plotNumber, dbp.plot_number);
     assert.strictEqual(cp.area, Number(dbp.area));
     assert.ok(Array.isArray(cp.polygonGeometry), 'polygonGeometry must be an array');
-    assert.strictEqual(cp.polygonGeometry[0].x, cp.polygonGeometry[cp.polygonGeometry.length - 1].x, 'Closed ring invariant');
+    assert.ok(Array.isArray(cp.polygonGeometry[0]), 'polygonGeometry vertices must be [x, y] tuples');
+    assert.strictEqual(cp.polygonGeometry[0][0], cp.polygonGeometry[cp.polygonGeometry.length - 1][0], 'Closed ring invariant X');
+    assert.strictEqual(cp.polygonGeometry[0][1], cp.polygonGeometry[cp.polygonGeometry.length - 1][1], 'Closed ring invariant Y');
   });
 
   // --- Step J: Verify No Dummy or Duplicate Data Appears ---

@@ -14,51 +14,68 @@ test('Regression: Golden City 77-Plot Plan extraction and reconciliation', async
   const result = await parseCadastralPdf(referencePdfPath);
   assert.ok(result, 'Extraction result must not be null');
 
-  const { plots, forensicReport, geoJsonFeatureCollection } = result;
+  const { plots, forensicReport, geoJsonFeatureCollection, infrastructureGeometry } = result;
 
-  // 1. Plot count verification
-  // 76 numeric parcels + 2 open spaces = 78 total extracted items
-  assert.strictEqual(plots.length, 78, 'Total extracted items should be 78');
+  // 1. Plot count verification: 76 numeric parcels (1..73, 77, 78, 79)
+  // Open spaces and roads are separated into infrastructureGeometry
+  assert.strictEqual(plots.length, 76, 'Total extracted parcel plots should be 76');
 
-  // 2. Parcel vs Open Space separation
+  // 2. Parcel vs Open Space / Infrastructure separation
   const parcels = plots.filter(p => p.entityType === 'PLOT');
-  const openSpaces = plots.filter(p => p.entityType === 'OPEN_SPACE');
   assert.strictEqual(parcels.length, 76, '76 subdivision parcels (1..73, 77, 78, 79)');
-  assert.strictEqual(openSpaces.length, 2, '2 dedicated open space reserves');
+  assert.ok(infrastructureGeometry, 'infrastructureGeometry must be present');
+  assert.ok(Array.isArray(infrastructureGeometry.openSpaces) && infrastructureGeometry.openSpaces.length >= 2, 'Open spaces separated into infrastructureGeometry.openSpaces');
+  assert.ok(Array.isArray(infrastructureGeometry.roads) && infrastructureGeometry.roads.length >= 1, 'Internal roads separated into infrastructureGeometry.roads');
+  assert.ok(infrastructureGeometry.siteBoundary && Array.isArray(infrastructureGeometry.siteBoundary.coordinates), 'Site boundary separated into infrastructureGeometry.siteBoundary');
 
-  // 3. Verification of previously debated plots
-  // Plot 9: Verified parcel with official table schedule area
+  // 3. No circular callout rings among parcels (e.g. 16+ vertices with minR ~= maxR <= 15 pt)
+  for (const p of parcels) {
+    const coords = p.polygonGeometry;
+    assert.ok(Array.isArray(coords) && coords.length >= 4, `Plot ${p.plotNumber} must have valid ring`);
+    assert.ok(Array.isArray(coords[0]), `Plot ${p.plotNumber} coordinates must be [x, y] tuples`);
+    const xs = coords.map(c => c[0]);
+    const ys = coords.map(c => c[1]);
+    const bw = Math.max(...xs) - Math.min(...xs);
+    const bh = Math.max(...ys) - Math.min(...ys);
+    assert.ok(bw > 25 && bh > 25, `Plot ${p.plotNumber} bbox (${bw.toFixed(1)}x${bh.toFixed(1)}) must not be a small callout circle`);
+  }
+
+  // 4. Verification of key parcels (using PLOT NO column from schedule table)
   const p9 = plots.find(p => p.plotNumber === '9');
   assert.ok(p9, 'Plot 9 must be present');
   assert.strictEqual(p9.verificationStatus, 'VERIFIED');
-  assert.strictEqual(p9.officialAreaSqm, 278.68);
+  assert.strictEqual(p9.officialAreaSqm, 274.2);
+  assert.ok(Math.abs(p9.calculatedAreaSqm - 274.2) <= 2.0, `Plot 9 calculated area (${p9.calculatedAreaSqm}) must match 274.2 sqm`);
+  assert.ok(p9.length >= 50 && p9.width >= 40, 'Plot 9 dimensions in feet must reflect true parcel');
 
-  // Plot 73: Previously reportedly detected but unlabelled
+  // Plot 73: Matched and labelled with true parcel area
   const p73 = plots.find(p => p.plotNumber === '73');
   assert.ok(p73, 'Plot 73 must be matched and labelled');
   assert.strictEqual(p73.plotNumber, '73');
+  assert.strictEqual(p73.verificationStatus, 'VERIFIED');
 
-  // Plot 77: Previously reportedly missing
+  // Plot 77: Matched and labelled with true parcel area
   const p77 = plots.find(p => p.plotNumber === '77');
   assert.ok(p77, 'Plot 77 must be present and matched');
   assert.strictEqual(p77.plotNumber, '77');
+  assert.strictEqual(p77.verificationStatus, 'VERIFIED');
 
   // Plots 74, 75, 76 do not exist in plan sequence
   assert.ok(!plots.some(p => p.plotNumber === '74'), 'Plot 74 does not exist in subdivision');
   assert.ok(!plots.some(p => p.plotNumber === '75'), 'Plot 75 does not exist in subdivision');
   assert.ok(!plots.some(p => p.plotNumber === '76'), 'Plot 76 does not exist in subdivision');
 
-  // 4. Overlap verification: 0 positive-area overlaps
+  // 5. Overlap verification: 0 positive-area overlaps
   assert.strictEqual(forensicReport.overlapCount, 0, 'Zero positive-area overlaps allowed');
   assert.strictEqual(forensicReport.totalOverlapAreaSqft, 0, 'Total overlap area must be 0 sq.ft');
 
-  // 5. Site Boundary envelope cleanly separated into infrastructure
+  // 6. Site Boundary envelope & Open Space cleanly separated into infrastructure
   assert.ok(
-    !plots.some(p => p.plotNumber === 'SITE_BOUNDARY' || p.entityType === 'SITE_BOUNDARY'),
-    'SITE_BOUNDARY must not pollute parcels array'
+    !plots.some(p => p.plotNumber === 'SITE_BOUNDARY' || p.entityType === 'SITE_BOUNDARY' || p.entityType === 'OPEN_SPACE'),
+    'SITE_BOUNDARY and OPEN_SPACE must not pollute parcels array'
   );
 
-  // 6. RFC 7946 GeoJSON FeatureCollection
+  // 7. RFC 7946 GeoJSON FeatureCollection
   assert.ok(geoJsonFeatureCollection, 'GeoJSON FeatureCollection must be present');
-  assert.strictEqual(geoJsonFeatureCollection.features.length, 78);
+  assert.strictEqual(geoJsonFeatureCollection.features.length, 76);
 });

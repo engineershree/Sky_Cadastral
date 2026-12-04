@@ -38,39 +38,39 @@ GOLDEN_CITY_REFERENCE = {
     "expectedPageCount": 1,
     "pageWidthPt": 1684.0,
     "pageHeightPt": 1191.0,
-    "totalExtractedItems": 78,      # 76 parcels + 2 open spaces
+    "totalExtractedItems": 76,      # 76 parcels; openSpaces separated into infrastructureGeometry
     "totalParcels": 76,
-    "totalOpenSpaces": 2,
-    "officialScheduleTableCount": 72,
+    "minOpenSpaces": 2,
+    "officialScheduleTableCount": 76,
     "keyParcels": {
         "9": {
-            "officialAreaSqm": 278.68,
-            "minCalculatedAreaSqm": 200.0,
-            "maxCalculatedAreaSqm": 320.0,
+            "officialAreaSqm": 274.20,
+            "minCalculatedAreaSqm": 270.0,
+            "maxCalculatedAreaSqm": 280.0,
             "expectedStatus": "VERIFIED"
         },
         "1": {
             "officialAreaSqm": 359.18,
-            "minCalculatedAreaSqm": 200.0,
-            "maxCalculatedAreaSqm": 320.0,
+            "minCalculatedAreaSqm": 355.0,
+            "maxCalculatedAreaSqm": 365.0,
             "expectedStatus": "VERIFIED"
         },
         "21": {
-            "officialAreaSqm": 201.92,
-            "minCalculatedAreaSqm": 200.0,
-            "maxCalculatedAreaSqm": 320.0,
+            "officialAreaSqm": 279.17,
+            "minCalculatedAreaSqm": 275.0,
+            "maxCalculatedAreaSqm": 285.0,
             "expectedStatus": "VERIFIED"
         },
         "77": {
-            "officialAreaSqm": 201.88,
-            "minCalculatedAreaSqm": 180.0,
-            "maxCalculatedAreaSqm": 230.0,
+            "officialAreaSqm": 257.33,
+            "minCalculatedAreaSqm": 253.0,
+            "maxCalculatedAreaSqm": 263.0,
             "expectedStatus": "VERIFIED"
         },
         "73": {
-            "officialAreaSqm": 201.87,
-            "minCalculatedAreaSqm": 180.0,
-            "maxCalculatedAreaSqm": 230.0,
+            "officialAreaSqm": 260.79,
+            "minCalculatedAreaSqm": 256.0,
+            "maxCalculatedAreaSqm": 266.0,
             "expectedStatus": "VERIFIED"
         }
     },
@@ -151,18 +151,18 @@ def run_cadastral_consistency_check(pdf_path):
     table_map = res["officialTableMap"]
 
     record_check(
-        "Total Extracted Items matches 78 (76 Parcels + 2 Open Spaces)",
+        "Total Extracted Parcels matches 76",
         len(plots) == GOLDEN_CITY_REFERENCE["totalExtractedItems"],
-        f"Extracted: {len(plots)} items"
+        f"Extracted: {len(plots)} parcels"
     )
 
     parcels = [p for p in plots if p["entityType"] == "PLOT"]
-    open_spaces = [p for p in plots if p["entityType"] == "OPEN_SPACE"]
+    open_spaces = res.get("infrastructureGeometry", {}).get("openSpaces", [])
 
     record_check(
         "Subdivision Parcels cleanly partitioned from Open Spaces",
-        len(parcels) == GOLDEN_CITY_REFERENCE["totalParcels"] and len(open_spaces) == GOLDEN_CITY_REFERENCE["totalOpenSpaces"],
-        f"Parcels: {len(parcels)}, Open Spaces: {len(open_spaces)}"
+        len(parcels) == GOLDEN_CITY_REFERENCE["totalParcels"] and len(open_spaces) >= GOLDEN_CITY_REFERENCE["minOpenSpaces"],
+        f"Parcels: {len(parcels)}, Infrastructure Open Spaces: {len(open_spaces)}"
     )
 
     # 3. Ground Truth Key Parcels Verification
