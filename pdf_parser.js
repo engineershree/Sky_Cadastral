@@ -221,8 +221,20 @@ export async function parseCadastralDocument(inputBufferOrPath) {
 function _executePythonExtractor(targetPdfPath, tempFilePath) {
   const scriptPath = path.join(__dirname, 'cadastral_extractor.py');
   const envPython = process.env.CADASTRAL_PYTHON_BIN ? [process.env.CADASTRAL_PYTHON_BIN] : [];
+  let buildPython = [];
+  try {
+    const markerPath = path.join(__dirname, '.cadastral_python_path');
+    if (fs.existsSync(markerPath)) {
+      const p = fs.readFileSync(markerPath, 'utf8').trim();
+      if (p && fs.existsSync(p)) buildPython = [p];
+    }
+  } catch (_) { }
+  const venvPython = process.platform === 'win32'
+    ? path.join(__dirname, '.venv', 'Scripts', 'python.exe')
+    : path.join(__dirname, '.venv', 'bin', 'python');
+  const venvCandidates = fs.existsSync(venvPython) ? [venvPython] : [];
   const defaultCandidates = process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python'];
-  const pythonCandidates = [...new Set([...envPython, ...defaultCandidates])];
+  const pythonCandidates = [...new Set([...envPython, ...buildPython, ...venvCandidates, ...defaultCandidates])];
 
   const cleanup = () => {
     if (tempFilePath && fs.existsSync(tempFilePath)) {
@@ -233,17 +245,21 @@ function _executePythonExtractor(targetPdfPath, tempFilePath) {
   return new Promise((resolve, reject) => {
     const runExtractor = (candidateIndex) => {
       const pythonCmd = pythonCandidates[candidateIndex];
-      execFile(pythonCmd, [scriptPath, targetPdfPath], { maxBuffer: 50 * 1024 * 1024, timeout: 75000 }, (error, stdout, stderr) => {
-        if (error && candidateIndex + 1 < pythonCandidates.length && !error.killed) {
-          return runExtractor(candidateIndex + 1);
-        }
+      execFile(
+        pythonCmd,
+        [scriptPath, targetPdfPath],
+        { cwd: __dirname, env: { ...process.env }, maxBuffer: 50 * 1024 * 1024, timeout: 75000 },
+        (error, stdout, stderr) => {
+          if (error && error.code === 'ENOENT' && candidateIndex + 1 < pythonCandidates.length && !error.killed) {
+            return runExtractor(candidateIndex + 1);
+          }
 
-        cleanup();
+          cleanup();
 
-        if (error) {
-          console.error('❌ Python Cadastral Extractor Error:', stderr || error.message);
-          return reject(new Error(`Cadastral Extraction Failed: ${stderr || error.message}`));
-        }
+          if (error) {
+            console.error('❌ Python Cadastral Extractor Error:', stderr || error.message);
+            return reject(new Error(`Cadastral Extraction Failed: ${stderr || error.message}`));
+          }
 
         try {
           const jsonStart = stdout.indexOf('{');

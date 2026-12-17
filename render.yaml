@@ -1,8 +1,9 @@
 services:
   - type: web
     name: sky-cadastral-admin
-    env: docker
-    dockerfilePath: ./Dockerfile
+    env: node
+    buildCommand: bash scripts/install_python_deps.sh && npm install
+    startCommand: npm start
     healthCheckPath: /api/health
     envVars:
       - key: PORT

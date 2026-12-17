@@ -38,4 +38,6 @@ dist-ssr/
 # Scratch & temporary testing dumps
 scratch/
 test_output/
+.cadastral_python_path
+.venv/
 
