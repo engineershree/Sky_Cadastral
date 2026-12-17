@@ -31,8 +31,21 @@ function isValidPdfMagicHeader(buffer) {
   return false;
 }
 
+function isValidImageMagicHeader(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 16) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) {
+    return '.png';
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
+    return '.jpg';
+  }
+  return null;
+}
+
 /**
- * Periodic reaper to clean up any temporary PDF files older than 10 minutes
+ * Periodic reaper to clean up any temporary PDF/image files older than 10 minutes
  */
 function reapStaleTempFiles() {
   try {
@@ -40,7 +53,7 @@ function reapStaleTempFiles() {
     const now = Date.now();
     const files = fs.readdirSync(SECURE_TEMP_DIR);
     for (const f of files) {
-      if (f.startsWith('cadastral_') && f.endsWith('.pdf')) {
+      if (f.startsWith('cadastral_') && /\.(pdf|png|jpe?g)$/i.test(f)) {
         const fullPath = path.join(SECURE_TEMP_DIR, f);
         try {
           const stats = fs.statSync(fullPath);
@@ -123,9 +136,89 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
     fs.writeFileSync(tempFilePath, pdfBufferOrPath, { mode: 0o600 });
     targetPdfPath = tempFilePath;
   } else {
-    throw new Error('Security Error: Invalid PDF input: expected a valid file path string or Buffer');
+    throw new Error('Security Error: Invalid PDF input: expected a valid file string or Buffer');
   }
 
+  return _executePythonExtractor(targetPdfPath, tempFilePath);
+}
+
+/**
+ * Executes the Python Cadastral Extraction Engine on a PDF, PNG, or JPG/JPEG file.
+ */
+export async function parseCadastralDocument(inputBufferOrPath) {
+  let tempFilePath = null;
+  let targetDocPath = '';
+
+  if (typeof inputBufferOrPath === 'string') {
+    if (/[\0\r\n]/.test(inputBufferOrPath) || inputBufferOrPath.trim().startsWith('-')) {
+      throw new Error('Security Error: Illegal characters or command flags detected in file path');
+    }
+
+    const trimmedPath = inputBufferOrPath.trim();
+    const ext = path.extname(trimmedPath).toLowerCase();
+    if (!['.pdf', '.png', '.jpg', '.jpeg'].includes(ext)) {
+      throw new Error(`Security Error: Invalid file type "${ext}". Expected .pdf, .png, .jpg, or .jpeg.`);
+    }
+
+    const resolvedPath = path.resolve(trimmedPath);
+    if (!fs.existsSync(resolvedPath)) {
+      throw new Error(`Security Error: Target file does not exist at path: ${trimmedPath}`);
+    }
+
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error('Security Error: Target path is not a regular file');
+    }
+    if (stat.size < 50) {
+      throw new Error('Security Error: Target file is empty or corrupted (size < 50 bytes)');
+    }
+
+    const fd = fs.openSync(resolvedPath, 'r');
+    const headerBuf = Buffer.alloc(64);
+    fs.readSync(fd, headerBuf, 0, 64, 0);
+    fs.closeSync(fd);
+
+    if (ext === '.pdf' && !isValidPdfMagicHeader(headerBuf)) {
+      throw new Error('Security Error: Target file does not have a valid %PDF- header signature');
+    }
+    if (ext !== '.pdf' && !isValidImageMagicHeader(headerBuf)) {
+      throw new Error(`Security Error: Target image file does not have a valid PNG/JPEG magic header`);
+    }
+
+    targetDocPath = resolvedPath;
+  } else if (Buffer.isBuffer(inputBufferOrPath)) {
+    if (inputBufferOrPath.length < 50) {
+      throw new Error('Security Error: Document buffer is empty or corrupted (size < 50 bytes)');
+    }
+    if (inputBufferOrPath.length > 50 * 1024 * 1024) {
+      throw new Error('Security Error: Document buffer exceeds maximum allowed limit of 50 MB');
+    }
+
+    let ext = null;
+    if (isValidPdfMagicHeader(inputBufferOrPath)) {
+      ext = '.pdf';
+    } else {
+      ext = isValidImageMagicHeader(inputBufferOrPath);
+    }
+    if (!ext) {
+      throw new Error('Security Error: Uploaded buffer does not contain a valid PDF, PNG, or JPEG magic header');
+    }
+
+    if (!fs.existsSync(SECURE_TEMP_DIR)) {
+      fs.mkdirSync(SECURE_TEMP_DIR, { recursive: true, mode: 0o700 });
+    }
+    const randomSuffix = crypto.randomBytes(16).toString('hex');
+    tempFilePath = path.join(SECURE_TEMP_DIR, `cadastral_${Date.now()}_${randomSuffix}${ext}`);
+    fs.writeFileSync(tempFilePath, inputBufferOrPath, { mode: 0o600 });
+    targetDocPath = tempFilePath;
+  } else {
+    throw new Error('Security Error: Invalid input: expected a valid file path string or Buffer');
+  }
+
+  return _executePythonExtractor(targetDocPath, tempFilePath);
+}
+
+function _executePythonExtractor(targetPdfPath, tempFilePath) {
   const scriptPath = path.join(__dirname, 'cadastral_extractor.py');
   const pythonCandidates = process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python'];
 
@@ -163,35 +256,43 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
           // Map Python result to backend schema plots format (parcel plots only; openSpaces live in infrastructureGeometry)
           const plots = (jsonResult.matchedPlots || [])
             .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY')
-            .map((p, idx) => ({
-              plotId: p.plotId,
-              plotNumber: p.plotNumber,
-              entityType: p.entityType || 'PLOT',
-              area: p.officialAreaSqft || p.calculatedAreaSqft,
-              documentArea: p.officialAreaSqft,
-              calculatedAreaSqft: p.calculatedAreaSqft,
-              officialAreaSqft: p.officialAreaSqft,
-              calculatedAreaSqm: p.calculatedAreaSqm,
-              officialAreaSqm: p.officialAreaSqm,
-              areaDifferenceSqm: p.areaDifferenceSqm,
-              unit: 'sq.ft',
-              length: p.length || 50,
-              width: p.width || 30,
-              edgeDimensions: p.edgeDimensions || [],
-              facing: p.facing || 'East',
-              facingRoadWidth: p.facingRoadWidth || 30,
-              polygonGeometry: p.polygonGeometry,
-              canonicalGeometry: p.canonicalGeometry,
-              pricePerSqFt: 2200 + (idx % 5) * 100,
-              valuation: Math.round((p.officialAreaSqft || p.calculatedAreaSqft) * (2200 + (idx % 5) * 100)),
-              status: 'Available',
-              sourcePdfPage: p.sourcePdfPage || 1,
-              labelCenter: p.labelCenter || [0, 0],
-              verificationStatus: p.verificationStatus,
-              valuationNotes: p.verificationStatus === 'VERIFIED'
-                ? 'Verified cadastral vector geometry matched against official table area.'
-                : `Geometry area mismatch: calculated ${p.calculatedAreaSqm} sqm vs official table ${p.officialAreaSqm} sqm.`
-            }));
+            .map((p, idx) => {
+              const isUncalibrated = p.measurementState === 'UNCALIBRATED' || p.verificationStatus === 'UNCALIBRATED';
+              const resolvedAreaSqft = isUncalibrated ? null : (p.officialAreaSqft || p.calculatedAreaSqft);
+              return {
+                plotId: p.plotId,
+                plotNumber: p.plotNumber,
+                entityType: p.entityType || 'PLOT',
+                area: resolvedAreaSqft,
+                documentArea: isUncalibrated ? null : p.officialAreaSqft,
+                calculatedAreaSqft: p.calculatedAreaSqft,
+                officialAreaSqft: p.officialAreaSqft,
+                calculatedAreaSqm: p.calculatedAreaSqm,
+                officialAreaSqm: p.officialAreaSqm,
+                areaDifferenceSqm: p.areaDifferenceSqm,
+                rawAreaPt2: p.rawAreaPt2 ?? null,
+                measurementState: p.measurementState || 'CALCULATED',
+                unit: isUncalibrated ? 'uncalibrated' : 'sq.ft',
+                length: isUncalibrated ? null : (p.length || 50),
+                width: isUncalibrated ? null : (p.width || 30),
+                edgeDimensions: p.edgeDimensions || [],
+                facing: p.facing || 'East',
+                facingRoadWidth: isUncalibrated ? null : (p.facingRoadWidth || 30),
+                polygonGeometry: p.polygonGeometry,
+                canonicalGeometry: p.canonicalGeometry,
+                pricePerSqFt: isUncalibrated ? null : (2200 + (idx % 5) * 100),
+                valuation: isUncalibrated ? null : Math.round((resolvedAreaSqft || 0) * (2200 + (idx % 5) * 100)),
+                status: 'Available',
+                sourcePdfPage: p.sourcePdfPage || 1,
+                labelCenter: p.labelCenter || [0, 0],
+                verificationStatus: p.verificationStatus,
+                valuationNotes: isUncalibrated
+                  ? 'Uncalibrated source document: raw geometry extracted; manual scale calibration required before publishing.'
+                  : (p.verificationStatus === 'VERIFIED'
+                    ? 'Verified cadastral vector geometry matched against official table area.'
+                    : `Geometry area mismatch: calculated ${p.calculatedAreaSqm} sqm vs official table ${p.officialAreaSqm} sqm.`)
+              };
+            });
 
           // Compute layout bounds from extracted plot geometries
           let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -216,6 +317,7 @@ export async function parseCadastralPdf(pdfBufferOrPath) {
             forensicReport: jsonResult.forensicReport,
             officialTableMap: jsonResult.officialTableMap,
             geoJsonFeatureCollection: jsonResult.geoJsonFeatureCollection,
+            rfc7946GeoJsonFeatureCollection: jsonResult.rfc7946GeoJsonFeatureCollection,
             plots: plots,
             extractedPlotsCount: plots.length,
             infrastructureGeometry: jsonResult.infrastructureGeometry || { roads: [], openSpaces: [] },

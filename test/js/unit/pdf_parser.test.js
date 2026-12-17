@@ -94,9 +94,11 @@ test('Unit: GeoJSON FeatureCollection conforms strictly to RFC 7946', async () =
   assert.ok(fc, 'FeatureCollection should exist');
   assert.strictEqual(fc.type, 'FeatureCollection');
   assert.ok(Array.isArray(fc.features));
-  assert.strictEqual(fc.features.length, 30, 'Feature count should match 30 plots');
+  const plotFeatures = fc.features.filter(f => f.properties?.entityType === 'PLOT');
+  assert.strictEqual(plotFeatures.length, 30, 'Plot feature count should match 30 plots');
+  assert.ok(fc.features.length >= 30, 'FeatureCollection should include plots and non-plot cadastral features');
 
-  const f0 = fc.features[0];
+  const f0 = plotFeatures[0];
   assert.strictEqual(f0.type, 'Feature');
   assert.strictEqual(f0.geometry.type, 'Polygon');
   assert.ok(Array.isArray(f0.geometry.coordinates));

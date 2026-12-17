@@ -75,7 +75,9 @@ test('Regression: Golden City 77-Plot Plan extraction and reconciliation', async
     'SITE_BOUNDARY and OPEN_SPACE must not pollute parcels array'
   );
 
-  // 7. RFC 7946 GeoJSON FeatureCollection
+  // 7. RFC 7946 GeoJSON FeatureCollection (Plots + Infrastructure/Site Features)
   assert.ok(geoJsonFeatureCollection, 'GeoJSON FeatureCollection must be present');
-  assert.strictEqual(geoJsonFeatureCollection.features.length, 76);
+  const geoPlotFeatures = geoJsonFeatureCollection.features.filter(f => f.properties?.entityType === 'PLOT');
+  assert.strictEqual(geoPlotFeatures.length, 76);
+  assert.ok(geoJsonFeatureCollection.features.length > 76, 'FeatureCollection should also contain roads, open spaces, and survey boundary features');
 });

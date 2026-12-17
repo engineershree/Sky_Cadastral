@@ -9,7 +9,7 @@ import crypto from 'crypto';
 import Razorpay from 'razorpay';
 import nodemailer from 'nodemailer';
 import { pool, query } from './db.js';
-import { parseCadastralPdf } from './pdf_parser.js';
+import { parseCadastralPdf, parseCadastralDocument } from './pdf_parser.js';
 import { generatePureCadastralLayout } from './js_cadastral_generator.js';
 import {
   safeCompare,
@@ -867,6 +867,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
       unmatchedPolygons: extractionResult.unmatchedPolygons || [],
       forensicReport: forensicReport,
       geoJsonFeatureCollection: extractionResult.geoJsonFeatureCollection,
+      rfc7946GeoJsonFeatureCollection: extractionResult.rfc7946GeoJsonFeatureCollection,
       infrastructureGeometry: normalizedInfra,
       bounds: extractionResult.bounds,
       viewCenter: extractionResult.viewCenter,
@@ -878,6 +879,128 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
     });
   } catch (err) {
     console.error('❌ [CADASTRE] Fatal Extraction Route Error:', err);
+    res.status(500).json({ success: false, error: err.message, category: 'INTERNAL_ERROR' });
+  }
+});
+
+// POST /api/cadastral/parse-document - Universal PDF / PNG / JPG Cadastral Feature Extraction
+app.post('/api/cadastral/parse-document', parseCadastralUpload, async (req, res) => {
+  const startTime = Date.now();
+  try {
+    let docInput = null;
+    let fileName = 'Uploaded Cadastral Document';
+    let uploadedFile = null;
+
+    if (req.file) {
+      uploadedFile = req.file;
+    } else if (Array.isArray(req.files) && req.files.length > 0) {
+      uploadedFile = req.files.find((f) => f.buffer && f.buffer.length > 0) || req.files[0];
+    } else if (req.files && typeof req.files === 'object') {
+      const allFiles = Object.values(req.files).flat();
+      if (allFiles.length > 0) uploadedFile = allFiles[0];
+    }
+
+    if (uploadedFile) {
+      if (uploadedFile.buffer && Buffer.isBuffer(uploadedFile.buffer) && uploadedFile.buffer.length > 0) {
+        docInput = uploadedFile.buffer;
+      } else if (uploadedFile.path && fs.existsSync(uploadedFile.path)) {
+        docInput = fs.readFileSync(uploadedFile.path);
+      }
+      if (uploadedFile.originalname) {
+        fileName = uploadedFile.originalname.replace(/\.(pdf|png|jpe?g)$/i, '').replace(/_/g, ' ');
+      }
+    }
+
+    if (!docInput && Buffer.isBuffer(req.body) && req.body.length > 0) {
+      docInput = req.body;
+    }
+
+    if (!docInput && typeof req.body?.filePath === 'string' && req.body.filePath.trim()) {
+      const rawPath = req.body.filePath.trim();
+      if (/[\0\r\n]/.test(rawPath) || rawPath.startsWith('-') || rawPath.includes('..')) {
+        return res.status(400).json({ success: false, error: 'Security Error: Invalid file path.', category: 'INVALID_PATH' });
+      }
+      const safeBasename = path.basename(rawPath);
+      if (/\.(pdf|png|jpe?g)$/i.test(safeBasename)) {
+        const candidate = path.join(__dirname, safeBasename);
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          docInput = fs.readFileSync(candidate);
+          fileName = safeBasename.replace(/\.(pdf|png|jpe?g)$/i, '').replace(/_/g, ' ');
+        }
+      }
+    }
+
+    if (!docInput || docInput.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No PDF or image file provided.',
+        category: 'MISSING_FILE'
+      });
+    }
+
+    if (docInput.length < 50) {
+      return res.status(400).json({
+        success: false,
+        error: 'Uploaded document is empty or corrupted (< 50 bytes).',
+        category: 'INVALID_FILE_SIZE'
+      });
+    }
+
+    const allowedMimes = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/jpg', 'application/octet-stream']);
+    if (uploadedFile?.mimetype && !allowedMimes.has(uploadedFile.mimetype.toLowerCase())) {
+      return res.status(400).json({
+        success: false,
+        error: `Unsupported MIME type: ${uploadedFile.mimetype}`,
+        category: 'UNSUPPORTED_MIME_TYPE'
+      });
+    }
+
+    const isPdfSig = docInput.subarray(0, 5).toString('latin1') === '%PDF-';
+    const isPngSig = docInput[0] === 0x89 && docInput[1] === 0x50 && docInput[2] === 0x4E && docInput[3] === 0x47;
+    const isJpgSig = docInput[0] === 0xFF && docInput[1] === 0xD8 && docInput[2] === 0xFF;
+    if (!isPdfSig && !isPngSig && !isJpgSig) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid file signature: expected PDF, PNG, or JPEG.',
+        category: 'INVALID_FILE_SIGNATURE'
+      });
+    }
+
+    let extractionResult;
+    try {
+      extractionResult = await parseCadastralDocument(docInput);
+    } catch (err) {
+      return res.status(422).json({
+        success: false,
+        error: err.message,
+        category: 'PARSER_FAILURE'
+      });
+    }
+
+    const layoutName = (req.body?.layoutName || req.body?.name || fileName).trim();
+    const projectId = (req.body?.projectId || req.body?.areaId || 'AREA-001').trim();
+    const projectName = (req.body?.projectName || layoutName).trim();
+    const layoutId = `LAYOUT-${Date.now()}`;
+    const normalizedInfra = normalizeInfrastructureGeometry(extractionResult.infrastructureGeometry);
+
+    return res.status(200).json({
+      success: true,
+      layoutId,
+      layoutName,
+      projectId,
+      projectName,
+      plots: extractionResult.plots || [],
+      unmatchedPolygons: extractionResult.unmatchedPolygons || [],
+      forensicReport: extractionResult.forensicReport,
+      geoJsonFeatureCollection: extractionResult.geoJsonFeatureCollection,
+      rfc7946GeoJsonFeatureCollection: extractionResult.rfc7946GeoJsonFeatureCollection,
+      infrastructureGeometry: normalizedInfra,
+      bounds: extractionResult.bounds,
+      viewCenter: extractionResult.viewCenter,
+      diagnostics: extractionResult.diagnostics,
+      durationMs: Date.now() - startTime
+    });
+  } catch (err) {
     res.status(500).json({ success: false, error: err.message, category: 'INTERNAL_ERROR' });
   }
 });
@@ -920,17 +1043,33 @@ function normalizeInfrastructureGeometry(infra) {
     if (!item || typeof item !== 'object') return item;
     const out = { ...item };
     if (Array.isArray(item.coordinates)) {
-      out.coordinates = ensureClosedPolygon(item.coordinates);
+      // Preserve LineString (roadBoundaries) vs closed Polygon rings
+      if (item.entityType === 'ROAD_BOUNDARY') {
+        out.coordinates = item.coordinates;
+      } else {
+        out.coordinates = ensureClosedPolygon(item.coordinates);
+      }
     }
     if (Array.isArray(item.polygonGeometry)) {
       out.polygonGeometry = ensureClosedPolygon(item.polygonGeometry);
     }
     return out;
   };
+  const optionalKeys = [
+    'roadBoundaries', 'buildings', 'waterBodies', 'utilityCorridors',
+    'adjacentProperties', 'surveyBoundaries', 'landmarks', 'annotations'
+  ];
+  const extras = {};
+  for (const k of optionalKeys) {
+    if (Array.isArray(src[k])) {
+      extras[k] = src[k].map(normalizeItem);
+    }
+  }
   return {
     roads: Array.isArray(src.roads) ? src.roads.map(normalizeItem) : [],
     openSpaces: Array.isArray(src.openSpaces) ? src.openSpaces.map(normalizeItem) : [],
-    ...(src.siteBoundary ? { siteBoundary: normalizeItem(src.siteBoundary) } : {})
+    ...(src.siteBoundary ? { siteBoundary: normalizeItem(src.siteBoundary) } : {}),
+    ...extras
   };
 }
 

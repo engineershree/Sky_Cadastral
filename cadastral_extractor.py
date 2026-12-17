@@ -28,6 +28,22 @@ try:
 except ImportError:
     HAS_PDFPLUMBER = False
 
+try:
+    import cv2
+    from cadastral_raster_ocr import extract_raster_geometry, run_ocr_on_image, get_ocr_capabilities
+    HAS_RASTER_OCR = True
+except ImportError:
+    HAS_RASTER_OCR = False
+    def get_ocr_capabilities():
+        return {"available": False, "engine": "NONE", "status": "OCR_UNAVAILABLE"}
+
+from cadastral_features import (
+    classify_non_plot_features,
+    build_geojson_feature,
+    validate_all_features,
+    export_rfc7946_geojson,
+)
+
 def run_pdfplumber_cross_validation(pdf_path, page_count):
     """
     Secondary PDF Inspection & Cross-Validation using pdfplumber.
@@ -349,163 +365,237 @@ def simplify_parcel_polygon(poly, tolerance=0.15):
     return poly
 
 
-def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
+def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5, calibration=None, georeference=None):
     if not os.path.exists(pdf_path):
-        raise FileNotFoundError(f"PDF file not found at path: {pdf_path}")
-        
-    doc = pymupdf.open(pdf_path)
-    page_count = len(doc)
-    if page_count == 0:
-        raise ValueError("PDF document is empty (0 pages).")
-    if page_count > 25:
-        raise ValueError(f"PDF exceeds maximum page limit ({page_count} pages > 25 max). Cadastral layouts are restricted to 25 pages max.")
-        
-    doc_class = classify_document(doc)
+        raise FileNotFoundError(f"Document file not found at path: {pdf_path}")
+
+    ext = os.path.splitext(pdf_path)[1].lower()
+    is_image_input = ext in (".png", ".jpg", ".jpeg")
     file_size_bytes = os.path.getsize(pdf_path) if os.path.exists(pdf_path) else 0
+    source_doc_name = os.path.basename(pdf_path)
 
     all_spans = []
     raw_segments = []
     rejected_geometries = []
-    
+    raster_color_regions = []
+    ocr_engines_used = set()
+
     cumulative_y_offset = 0.0
     max_page_width = 0.0
     page_dimensions = []
 
-    # ---------------------------------------------------------
-    # 1. MULTI-PAGE PROCESSING & SPAN/VECTOR EXTRACTION
-    # ---------------------------------------------------------
-    for page_idx in range(page_count):
-        page = doc[page_idx]
-        page_rect = page.rect
-        cur_page_width = float(page_rect.width)
-        cur_page_height = float(page_rect.height)
-        max_page_width = max(max_page_width, cur_page_width)
-        page_dimensions.append((cur_page_width, cur_page_height))
-        page_y_offset = cumulative_y_offset
+    if is_image_input:
+        if not HAS_RASTER_OCR:
+            raise RuntimeError("OpenCV / raster OCR module is not available for image extraction.")
+        img_bgr = cv2.imread(pdf_path)
+        if img_bgr is None or img_bgr.size == 0:
+            raise ValueError(f"Unable to decode image file: {source_doc_name}")
+        img_h, img_w = img_bgr.shape[:2]
+        page_count = 1
+        max_page_width = float(img_w)
+        page_dimensions.append((float(img_w), float(img_h)))
+        cumulative_y_offset = float(img_h) + 50.0
 
-        # Rotation matrix support for rotated page metadata
-        rot = getattr(page, 'rotation', 0) or 0
-        rot_mat = page.rotation_matrix if rot != 0 else None
+        ocr_spans, ocr_eng = run_ocr_on_image(img_bgr, scale_to_doc=1.0, y_offset=0.0, page_idx=0)
+        ocr_engines_used.add(ocr_eng)
+        all_spans.extend(ocr_spans)
 
-        blocks = page.get_text("dict")["blocks"]
-        for b in blocks:
-            if "lines" in b:
-                for l in b["lines"]:
-                    for s in l["spans"]:
-                        txt = s["text"].strip()
-                        if txt:
-                            s_bbox = s["bbox"]
-                            if rot_mat:
-                                r_box = pymupdf.Rect(s_bbox) * rot_mat
-                                s_bbox = (min(r_box.x0, r_box.x1), min(r_box.y0, r_box.y1), max(r_box.x0, r_box.x1), max(r_box.y0, r_box.y1))
-                            y0_off = s_bbox[1] + page_y_offset
-                            y1_off = s_bbox[3] + page_y_offset
-                            all_spans.append({
-                                "text": txt,
-                                "bbox": (s_bbox[0], y0_off, s_bbox[2], y1_off),
-                                "x0": s_bbox[0],
-                                "y0": y0_off,
-                                "x1": s_bbox[2],
-                                "y1": y1_off,
-                                "cx": (s_bbox[0] + s_bbox[2]) / 2.0,
-                                "cy": (y0_off + y1_off) / 2.0,
-                                "size": s["size"],
-                                "font": s["font"],
-                                "page_idx": page_idx
-                            })
+        raster_res = extract_raster_geometry(img_bgr, scale_to_doc=1.0, y_offset=0.0, page_idx=0)
+        raw_segments.extend(raster_res["segments"])
+        raster_color_regions.extend(raster_res["colorRegions"])
 
-        drawings = page.get_drawings()
-        hatch_style_keys = detect_hatch_style_keys(drawings)
+        doc_class = {
+            "documentType": "RASTER_IMAGE",
+            "confidence": "MEDIUM" if ocr_spans else "LOW",
+            "vectorObjects": 0,
+            "textSpans": len(ocr_spans),
+            "ocrEngine": ocr_eng,
+            "status": "RASTER_OCR_ENGINE",
+        }
+        doc = None
+    else:
+        doc = pymupdf.open(pdf_path)
+        page_count = len(doc)
+        if page_count == 0:
+            raise ValueError("PDF document is empty (0 pages).")
+        if page_count > 25:
+            raise ValueError(f"PDF exceeds maximum page limit ({page_count} pages > 25 max). Cadastral layouts are restricted to 25 pages max.")
 
-        for d in drawings:
-            color = d.get("color")
-            if color:
-                r, g, b = color
-                # Exclude bright yellow hatch fill patterns if present
-                if r > 0.92 and g > 0.92 and b > 0.4:
-                    continue
+        doc_class = classify_document(doc)
 
-            c_key = tuple(round(float(x), 2) for x in color) if color else None
-            w_key = round(float(d.get("width") or 0.0), 2)
-            if d.get("fill") is None and (c_key, w_key) in hatch_style_keys:
-                continue
+        # ---------------------------------------------------------
+        # 1. MULTI-PAGE PROCESSING & SPAN/VECTOR (+ RASTER/OCR FALLBACK)
+        # ---------------------------------------------------------
+        for page_idx in range(page_count):
+            page = doc[page_idx]
+            page_rect = page.rect
+            cur_page_width = float(page_rect.width)
+            cur_page_height = float(page_rect.height)
+            max_page_width = max(max_page_width, cur_page_width)
+            page_dimensions.append((cur_page_width, cur_page_height))
+            page_y_offset = cumulative_y_offset
 
-            rect = d.get("rect")
-            if rect:
-                if rot_mat:
-                    r_tr = pymupdf.Rect(rect) * rot_mat
-                    rw = abs(r_tr[2] - r_tr[0])
-                    rh = abs(r_tr[3] - r_tr[1])
-                else:
-                    rw = abs(rect[2] - rect[0])
-                    rh = abs(rect[3] - rect[1])
-                # Exclude full-page document frame border rects (>92% width & height)
-                if rw > cur_page_width * 0.92 and rh > cur_page_height * 0.92:
-                    continue
+            # Rotation matrix support for rotated page metadata
+            rot = getattr(page, 'rotation', 0) or 0
+            rot_mat = page.rotation_matrix if rot != 0 else None
 
-            # Exclude circular plot-number callout bubbles
-            if is_callout_circle_drawing(d, rot_mat=rot_mat):
-                continue
+            page_text_count = 0
+            blocks = page.get_text("dict")["blocks"]
+            for b in blocks:
+                if "lines" in b:
+                    for l in b["lines"]:
+                        for s in l["spans"]:
+                            txt = s["text"].strip()
+                            if txt:
+                                page_text_count += 1
+                                s_bbox = s["bbox"]
+                                if rot_mat:
+                                    r_box = pymupdf.Rect(s_bbox) * rot_mat
+                                    s_bbox = (min(r_box.x0, r_box.x1), min(r_box.y0, r_box.y1), max(r_box.x0, r_box.x1), max(r_box.y0, r_box.y1))
+                                y0_off = s_bbox[1] + page_y_offset
+                                y1_off = s_bbox[3] + page_y_offset
+                                all_spans.append({
+                                    "text": txt,
+                                    "bbox": (s_bbox[0], y0_off, s_bbox[2], y1_off),
+                                    "x0": s_bbox[0],
+                                    "y0": y0_off,
+                                    "x1": s_bbox[2],
+                                    "y1": y1_off,
+                                    "cx": (s_bbox[0] + s_bbox[2]) / 2.0,
+                                    "cy": (y0_off + y1_off) / 2.0,
+                                    "size": s["size"],
+                                    "font": s["font"],
+                                    "page_idx": page_idx,
+                                    "extractionMethod": "VECTOR_TEXT",
+                                    "ocrConfidence": 1.0,
+                                })
 
-            for item in d.get("items", []):
-                cmd = item[0]
-                if cmd == 'l':
-                    p1, p2 = item[1], item[2]
-                    if rot_mat:
-                        p1 = p1 * rot_mat
-                        p2 = p2 * rot_mat
-                    x1, y1 = float(p1.x), float(p1.y + page_y_offset)
-                    x2, y2 = float(p2.x), float(p2.y + page_y_offset)
-                    if math.hypot(x2 - x1, y2 - y1) >= 0.5:
-                        raw_segments.append(((x1, y1), (x2, y2)))
-                elif cmd == 're':
-                    r_box = item[1]
-                    if rot_mat:
-                        r_tr = pymupdf.Rect(r_box) * rot_mat
-                        x0 = min(r_tr.x0, r_tr.x1)
-                        y0 = min(r_tr.y0, r_tr.y1)
-                        x1 = max(r_tr.x0, r_tr.x1)
-                        y1 = max(r_tr.y0, r_tr.y1)
-                    else:
-                        x0, y0, x1, y1 = r_box[0], r_box[1], r_box[2], r_box[3]
-                    x0, y0, x1, y1 = float(x0), float(y0 + page_y_offset), float(x1), float(y1 + page_y_offset)
-                    if abs(x1 - x0) > cur_page_width * 0.9 or abs(y1 - y0) > cur_page_height * 0.9:
+            drawings = page.get_drawings()
+            hatch_style_keys = detect_hatch_style_keys(drawings)
+            page_vector_segs_before = len(raw_segments)
+
+            for d in drawings:
+                color = d.get("color")
+                if color:
+                    r, g, b = color
+                    # Exclude bright yellow hatch fill patterns if present
+                    if r > 0.92 and g > 0.92 and b > 0.4:
                         continue
-                    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-                    for i in range(4):
-                        pa, pb = pts[i], pts[(i + 1) % 4]
-                        if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.5:
-                            raw_segments.append((pa, pb))
-                elif cmd == 'qu':
-                    q = item[1]
-                    q_pts = [q.ul, q.ur, q.lr, q.ll]
-                    if rot_mat:
-                        q_pts = [pt * rot_mat for pt in q_pts]
-                    pts = [(float(pt.x), float(pt.y + page_y_offset)) for pt in q_pts]
-                    for i in range(4):
-                        pa, pb = pts[i], pts[(i + 1) % 4]
-                        if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.5:
-                            raw_segments.append((pa, pb))
-                elif cmd == 'c':
-                    p1, p2, p3, p4 = item[1], item[2], item[3], item[4]
-                    if rot_mat:
-                        p1 = p1 * rot_mat
-                        p2 = p2 * rot_mat
-                        p3 = p3 * rot_mat
-                        p4 = p4 * rot_mat
-                    # High-fidelity cubic Bezier sampling (8 segments, 9 points)
-                    curve_pts = []
-                    for t_val in np.linspace(0.0, 1.0, 9):
-                        bx = (1-t_val)**3 * p1.x + 3*(1-t_val)**2 * t_val * p2.x + 3*(1-t_val) * t_val**2 * p3.x + t_val**3 * p4.x
-                        by = (1-t_val)**3 * (p1.y + page_y_offset) + 3*(1-t_val)**2 * t_val * (p2.y + page_y_offset) + 3*(1-t_val) * t_val**2 * (p3.y + page_y_offset) + t_val**3 * (p4.y + page_y_offset)
-                        curve_pts.append((float(bx), float(by)))
-                    for i in range(len(curve_pts) - 1):
-                        pa, pb = curve_pts[i], curve_pts[i + 1]
-                        if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.2:
-                            raw_segments.append((pa, pb))
 
-        # Cumulative Y offset increment for variable page height stacking
-        cumulative_y_offset += cur_page_height + 50.0
+                c_key = tuple(round(float(x), 2) for x in color) if color else None
+                w_key = round(float(d.get("width") or 0.0), 2)
+                if d.get("fill") is None and (c_key, w_key) in hatch_style_keys:
+                    continue
+
+                rect = d.get("rect")
+                if rect:
+                    if rot_mat:
+                        r_tr = pymupdf.Rect(rect) * rot_mat
+                        rw = abs(r_tr[2] - r_tr[0])
+                        rh = abs(r_tr[3] - r_tr[1])
+                    else:
+                        rw = abs(rect[2] - rect[0])
+                        rh = abs(rect[3] - rect[1])
+                    # Exclude full-page document frame border rects (>92% width & height)
+                    if rw > cur_page_width * 0.92 and rh > cur_page_height * 0.92:
+                        continue
+
+                # Exclude circular plot-number callout bubbles
+                if is_callout_circle_drawing(d, rot_mat=rot_mat):
+                    continue
+
+                for item in d.get("items", []):
+                    cmd = item[0]
+                    if cmd == 'l':
+                        p1, p2 = item[1], item[2]
+                        if rot_mat:
+                            p1 = p1 * rot_mat
+                            p2 = p2 * rot_mat
+                        x1, y1 = float(p1.x), float(p1.y + page_y_offset)
+                        x2, y2 = float(p2.x), float(p2.y + page_y_offset)
+                        if math.hypot(x2 - x1, y2 - y1) >= 0.5:
+                            raw_segments.append(((x1, y1), (x2, y2)))
+                    elif cmd == 're':
+                        r_box = item[1]
+                        if rot_mat:
+                            r_tr = pymupdf.Rect(r_box) * rot_mat
+                            x0 = min(r_tr.x0, r_tr.x1)
+                            y0 = min(r_tr.y0, r_tr.y1)
+                            x1 = max(r_tr.x0, r_tr.x1)
+                            y1 = max(r_tr.y0, r_tr.y1)
+                        else:
+                            x0, y0, x1, y1 = r_box[0], r_box[1], r_box[2], r_box[3]
+                        x0, y0, x1, y1 = float(x0), float(y0 + page_y_offset), float(x1), float(y1 + page_y_offset)
+                        if abs(x1 - x0) > cur_page_width * 0.9 or abs(y1 - y0) > cur_page_height * 0.9:
+                            continue
+                        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                        for i in range(4):
+                            pa, pb = pts[i], pts[(i + 1) % 4]
+                            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.5:
+                                raw_segments.append((pa, pb))
+                    elif cmd == 'qu':
+                        q = item[1]
+                        q_pts = [q.ul, q.ur, q.lr, q.ll]
+                        if rot_mat:
+                            q_pts = [pt * rot_mat for pt in q_pts]
+                        pts = [(float(pt.x), float(pt.y + page_y_offset)) for pt in q_pts]
+                        for i in range(4):
+                            pa, pb = pts[i], pts[(i + 1) % 4]
+                            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.5:
+                                raw_segments.append((pa, pb))
+                    elif cmd == 'c':
+                        p1, p2, p3, p4 = item[1], item[2], item[3], item[4]
+                        if rot_mat:
+                            p1 = p1 * rot_mat
+                            p2 = p2 * rot_mat
+                            p3 = p3 * rot_mat
+                            p4 = p4 * rot_mat
+                        # High-fidelity cubic Bezier sampling (8 segments, 9 points)
+                        curve_pts = []
+                        for t_val in np.linspace(0.0, 1.0, 9):
+                            bx = (1-t_val)**3 * p1.x + 3*(1-t_val)**2 * t_val * p2.x + 3*(1-t_val) * t_val**2 * p3.x + t_val**3 * p4.x
+                            by = (1-t_val)**3 * (p1.y + page_y_offset) + 3*(1-t_val)**2 * t_val * (p2.y + page_y_offset) + 3*(1-t_val) * t_val**2 * (p3.y + page_y_offset) + t_val**3 * (p4.y + page_y_offset)
+                            curve_pts.append((float(bx), float(by)))
+                        for i in range(len(curve_pts) - 1):
+                            pa, pb = curve_pts[i], curve_pts[i + 1]
+                            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) >= 0.2:
+                                raw_segments.append((pa, pb))
+
+            # Raster / OCR fallback for scanned pages or hybrid pages with embedded images
+            page_vector_added = len(raw_segments) - page_vector_segs_before
+            has_embedded_images = len(page.get_images(full=True)) > 0
+            needs_raster_geom = (page_vector_added == 0) or (has_embedded_images and page_vector_added < 10)
+            needs_ocr = (page_text_count == 0 and has_embedded_images) or (page_vector_added == 0 and page_text_count < 5) or (has_embedded_images and page_text_count < 20)
+            if HAS_RASTER_OCR and (needs_raster_geom or needs_ocr):
+                dpi = 200
+                scale_to_doc = 72.0 / float(dpi)
+                pix = page.get_pixmap(dpi=dpi)
+                img_np = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                if pix.n == 4:
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGBA2BGR)
+                elif pix.n == 3:
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+                else:
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_GRAY2BGR)
+
+                if needs_ocr:
+                    ocr_spans, ocr_eng = run_ocr_on_image(img_bgr, scale_to_doc=scale_to_doc, y_offset=page_y_offset, page_idx=page_idx)
+                    ocr_engines_used.add(ocr_eng)
+                    all_spans.extend(ocr_spans)
+                if needs_raster_geom:
+                    raster_res = extract_raster_geometry(img_bgr, scale_to_doc=scale_to_doc, y_offset=page_y_offset, page_idx=page_idx)
+                    raw_segments.extend(raster_res["segments"])
+                    raster_color_regions.extend(raster_res["colorRegions"])
+                    if doc_class["documentType"] == "RASTER_PDF":
+                        doc_class["status"] = "RASTER_OCR_ENGINE"
+                    elif doc_class["documentType"] == "HYBRID_PDF":
+                        doc_class["status"] = "HYBRID_VECTOR_RASTER_ENGINE"
+
+            # Cumulative Y offset increment for variable page height stacking
+            cumulative_y_offset += cur_page_height + 50.0
+
+    if doc is not None:
+        doc.close()
 
     total_document_height = (cumulative_y_offset - 50.0) if page_count > 0 else 800.0
     total_document_width = max_page_width if max_page_width > 0 else 1200.0
@@ -604,6 +694,19 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                             "officialAreaSqm": area_candidate
                         })
                 i += consumed
+
+    # Detect declared TOTAL row in schedule table (e.g. "TOTAL" + 19292.44)
+    declared_table_total_sqm = None
+    for row in cluster_rows(right_region_spans or all_spans, y_tol=4.0):
+        row_sorted = sorted(row, key=lambda s: s["x0"])
+        for j in range(len(row_sorted) - 1):
+            if row_sorted[j]["text"].strip().upper() == "TOTAL":
+                nxt = row_sorted[j + 1]["text"].strip()
+                if re.match(r'^\d+\.\d{1,2}$', nxt):
+                    declared_table_total_sqm = float(nxt)
+                    break
+        if declared_table_total_sqm is not None:
+            break
 
     def is_inside_table(cx, cy):
         for b in table_span_bboxes:
@@ -866,15 +969,43 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                 raw_ratios.append(best_poly.area / official_sqm)
             temp_matches.append((pnum_str, best_cand, best_poly, best_idx))
 
-    # Compute spatial scale factor (points per square meter)
-    if raw_ratios:
+    # Compute spatial scale factor (points per square meter) without unsafe default assumptions
+    manual_pts_per_sqm = None
+    if isinstance(calibration, dict) and calibration.get("ptsPerSqm"):
+        try:
+            cand_cal = float(calibration["ptsPerSqm"])
+            if cand_cal > 0:
+                manual_pts_per_sqm = cand_cal
+        except (ValueError, TypeError):
+            manual_pts_per_sqm = None
+
+    if manual_pts_per_sqm is not None:
+        pts_per_sqm = manual_pts_per_sqm
+        is_calibrated = True
+        calibration_status = "CALIBRATED_MANUAL"
+        scale_method = "MANUAL_CALIBRATION"
+    elif raw_ratios:
         med_ratio = float(np.median(raw_ratios))
         filtered_ratios = [r for r in raw_ratios if 0.5 * med_ratio <= r <= 1.5 * med_ratio]
         pts_per_sqm = float(np.median(filtered_ratios)) if filtered_ratios else med_ratio
+        is_calibrated = True
+        calibration_status = "CALIBRATED_FROM_TABLE"
+        scale_method = "TABLE_SCHEDULE_CALIBRATION"
+    elif doc_class["documentType"] in ("RASTER_PDF", "RASTER_IMAGE"):
+        # Unknown-scale raster document: do NOT invent real-world measurements from an arbitrary constant.
+        pts_per_sqm = 1.0
+        is_calibrated = False
+        calibration_status = "UNCALIBRATED"
+        scale_method = "UNAVAILABLE_RAW_UNITS_ONLY"
     else:
+        # Vector PDF without schedule table: use PDF point-space scale, marked CALCULATED (not VERIFIED)
         pts_per_sqm = 10.86
-    pts_per_ft = (pts_per_sqm / 10.7639) ** 0.5
-    pts_per_m = (pts_per_sqm) ** 0.5
+        is_calibrated = True
+        calibration_status = "VECTOR_POINT_DEFAULT"
+        scale_method = "VECTOR_DEFAULT_POINT_CALIBRATION"
+
+    pts_per_ft = (pts_per_sqm / 10.7639) ** 0.5 if is_calibrated else 1.0
+    pts_per_m = (pts_per_sqm) ** 0.5 if is_calibrated else 1.0
 
     # Match Open Space / Play Ground / Amenity polygons strictly for infrastructure
     infrastructure_open_spaces = []
@@ -983,32 +1114,50 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                 "length": seg_len_ft
             })
 
-        calc_sqm = round(poly.area / pts_per_sqm, 2)
-        calc_sqft = round(calc_sqm * 10.7639, 2)
+        raw_area_pt2 = round(poly.area, 2)
+        if is_calibrated:
+            calc_sqm = round(poly.area / pts_per_sqm, 2)
+            calc_sqft = round(calc_sqm * 10.7639, 2)
 
-        # Reconcile calculated area against official schedule table map
-        official_sqm_raw = official_table_map.get(pnum_str, None)
-        effective_tol_sqm = float(os.environ.get('CADASTRAL_TOLERANCE_SQM', tolerance_sqm))
-        effective_tol_pct = float(os.environ.get('CADASTRAL_TOLERANCE_PCT', 0.05))
+            # Reconcile calculated area against official schedule table map
+            official_sqm_raw = official_table_map.get(pnum_str, None)
+            effective_tol_sqm = float(os.environ.get('CADASTRAL_TOLERANCE_SQM', tolerance_sqm))
+            effective_tol_pct = float(os.environ.get('CADASTRAL_TOLERANCE_PCT', 0.05))
 
-        status, official_sqm, diff_sqm = reconcile_plot_verification(
-            calc_sqm, official_sqm_raw,
-            tolerance_sqm=effective_tol_sqm,
-            tolerance_pct=effective_tol_pct
-        )
-        official_sqft = round(official_sqm * 10.7639, 2)
+            status, official_sqm, diff_sqm = reconcile_plot_verification(
+                calc_sqm, official_sqm_raw,
+                tolerance_sqm=effective_tol_sqm,
+                tolerance_pct=effective_tol_pct
+            )
+            official_sqft = round(official_sqm * 10.7639, 2)
+            approx_length, approx_width = compute_parcel_length_width_ft(poly, pts_per_ft)
+            if status == "VERIFIED":
+                plot_meas_state = "VERIFIED"
+            elif status == "GEOMETRY_MISMATCH":
+                plot_meas_state = "REQUIRES_REVIEW"
+            else:
+                plot_meas_state = "CALCULATED"
+        else:
+            calc_sqm = None
+            calc_sqft = None
+            official_sqm = None
+            official_sqft = None
+            diff_sqm = None
+            status = "UNCALIBRATED"
+            plot_meas_state = "UNCALIBRATED"
+            approx_length, approx_width = None, None
 
-        approx_length, approx_width = compute_parcel_length_width_ft(poly, pts_per_ft)
-
-        if calc_sqm > 5000.0 or poly.area > (page_width * page_height * 0.3):
+        if (is_calibrated and calc_sqm > 5000.0) or poly.area > (page_width * page_height * 0.3):
             # Macro-polygon / Layout Envelope: store in infrastructure, do NOT add to parcel plots
             extracted_site_boundary = {
                 "id": "site-boundary-extracted",
                 "name": "Site Boundary Envelope",
                 "coordinates": source_coords,
                 "canonicalGeometry": canonical_coords,
+                "rawAreaPt2": raw_area_pt2,
                 "calculatedAreaSqm": calc_sqm,
-                "calculatedAreaSqft": calc_sqft
+                "calculatedAreaSqft": calc_sqft,
+                "measurementState": "CALCULATED" if is_calibrated else "UNCALIBRATED"
             }
             continue
 
@@ -1022,12 +1171,14 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
             "edgeDimensions": edge_dimensions,
             "length": approx_length,
             "width": approx_width,
+            "rawAreaPt2": raw_area_pt2,
             "calculatedAreaSqm": calc_sqm,
             "calculatedAreaSqft": calc_sqft,
             "officialAreaSqm": official_sqm,
             "officialAreaSqft": official_sqft,
             "areaDifferenceSqm": diff_sqm,
             "verificationStatus": status,
+            "measurementState": plot_meas_state,
             "sourcePdfPage": lbl.get("page_idx", 0) + 1,
             "labelCenter": [round(lbl["cx"], 2), round(lbl["cy"], 2)]
         })
@@ -1049,6 +1200,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
             aspect = max(bw, bh) / (min(bw, bh) + 0.001)
 
             if poly.area > (page_width * page_height * 0.3) or calc_sqm > 30000.0:
+                used_poly_indices.add(idx)
                 if not extracted_site_boundary:
                     canonical_coords = [[round((x - cx_origin) / pts_per_m, 2), round((cy_origin - y) / pts_per_m, 2)] for x, y in poly.exterior.coords]
                     extracted_site_boundary = {
@@ -1060,6 +1212,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                         "calculatedAreaSqft": round(calc_sqm * 10.7639, 2)
                     }
             elif poly.area > 5000 and aspect > 3.0:
+                used_poly_indices.add(idx)
                 infrastructure_roads.append({
                     "id": f"road-extracted-{idx+1}",
                     "name": f"Extracted Layout Road {len(infrastructure_roads)+1}",
@@ -1069,6 +1222,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                     "calculatedAreaSqft": round(calc_sqm * 10.7639, 2)
                 })
             elif poly.area > 50000:
+                used_poly_indices.add(idx)
                 infrastructure_open_spaces.append({
                     "id": f"green-extracted-{idx+1}",
                     "name": f"Extracted Open Space {len(infrastructure_open_spaces)+1}",
@@ -1076,13 +1230,6 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                     "bounds": [round(bounds[0], 2), round(bounds[1], 2), round(bw, 2), round(bh, 2)],
                     "calculatedAreaSqm": calc_sqm,
                     "calculatedAreaSqft": round(calc_sqm * 10.7639, 2)
-                })
-            else:
-                unmatched_polygons.append({
-                    "tempId": f"UNKNOWN_POLY_{idx+1}",
-                    "polygonGeometry": coords,
-                    "calculatedAreaSqm": calc_sqm,
-                    "verificationStatus": "NEEDS_REVIEW"
                 })
 
     # Reconstruct internal road corridors & unified site boundary envelope when roads are open corridors
@@ -1167,7 +1314,9 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                             continue
                         if is_inside_table(rg.centroid.x, rg.centroid.y):
                             continue
-                        rg_clean = simplify_parcel_polygon(Polygon(rg.exterior), tolerance=0.2)
+                        large_holes = [list(ring.coords) for ring in rg.interiors if Polygon(ring).area >= 100.0]
+                        rg_with_holes = Polygon(rg.exterior, large_holes) if large_holes else Polygon(rg.exterior)
+                        rg_clean = rg_with_holes.simplify(0.2, preserve_topology=True)
                         # Remove sub-0.1pt pinches so 2-decimal rounding preserves strict ring validity
                         rg_clean = rg_clean.buffer(-0.08, join_style=2).buffer(0.08, join_style=2)
                         if not rg_clean.is_valid:
@@ -1176,22 +1325,42 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
                         for sr in sub_roads:
                             if sr.geom_type != 'Polygon' or sr.area < 400.0:
                                 continue
+                            sr_holes = [
+                                [[round(float(x), 2), round(float(y), 2)] for x, y in ring.coords]
+                                for ring in sr.interiors if Polygon(ring).area >= 100.0
+                            ]
                             sr_ext = simplify_parcel_polygon(Polygon(sr.exterior), tolerance=0.15)
                             r_coords = [[round(float(x), 2), round(float(y), 2)] for x, y in sr_ext.exterior.coords]
-                            r_poly = Polygon(r_coords)
+                            r_poly = Polygon(r_coords, sr_holes) if sr_holes else Polygon(r_coords)
                             if not r_poly.is_valid:
                                 rep_poly = make_valid(r_poly)
                                 rep_parts = list(rep_poly.geoms) if hasattr(rep_poly, 'geoms') else [rep_poly]
                                 r_poly = max([g for g in rep_parts if g.geom_type == 'Polygon'], key=lambda g: g.area, default=None)
-                                if r_poly is None or r_poly.area < 400.0:
-                                    continue
-                                r_coords = [[round(float(x), 2), round(float(y), 2)] for x, y in r_poly.exterior.coords]
+                            # Guarantee strict road-and-plot separation: never allow road smoothing/simplification
+                            # to encroach into parcel or open-space blocks.
+                            if r_poly is not None and not r_poly.is_empty:
+                                r_poly = r_poly.difference(blocks_union)
+                                if not r_poly.is_valid:
+                                    r_poly = make_valid(r_poly)
+                                if hasattr(r_poly, 'geoms'):
+                                    r_parts = [g for g in r_poly.geoms if g.geom_type == 'Polygon' and g.area >= 400.0]
+                                    r_poly = max(r_parts, key=lambda g: g.area, default=None)
+                                elif r_poly.geom_type != 'Polygon':
+                                    r_poly = None
+                            if r_poly is None or r_poly.area < 400.0:
+                                continue
+                            r_coords = [[round(float(x), 2), round(float(y), 2)] for x, y in r_poly.exterior.coords]
+                            sr_holes = [
+                                [[round(float(x), 2), round(float(y), 2)] for x, y in ring.coords]
+                                for ring in r_poly.interiors if Polygon(ring).area >= 100.0
+                            ]
                             rb = r_poly.bounds
                             r_sqm = round(r_poly.area / pts_per_sqm, 2)
                             infrastructure_roads.append({
                                 "id": f"road-extracted-{len(infrastructure_roads)+1}",
                                 "name": f"Internal Layout Road {len(infrastructure_roads)+1}",
                                 "coordinates": r_coords,
+                                **({"interiors": sr_holes} if sr_holes else {}),
                                 "bounds": [round(rb[0], 2), round(rb[1], 2), round(rb[2] - rb[0], 2), round(rb[3] - rb[1], 2)],
                                 "calculatedAreaSqm": r_sqm,
                                 "calculatedAreaSqft": round(r_sqm * 10.7639, 2)
@@ -1273,13 +1442,157 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
 
     explicitly_excluded = [61, 66, 67, 72, 74, 75, 76]
 
-    pdfplumber_audit = run_pdfplumber_cross_validation(pdf_path, page_count)
+    pdfplumber_audit = (
+        {"status": "NOT_APPLICABLE_RASTER_IMAGE", "crossValidationPassed": True}
+        if is_image_input
+        else run_pdfplumber_cross_validation(pdf_path, page_count)
+    )
+
+    # Universal Semantic Feature Classification & GeoJSON Feature Assembly
+    extra_infra, unmatched_polygons, extra_geojson_features = classify_non_plot_features(
+        all_polys=all_polys,
+        used_poly_indices=used_poly_indices,
+        all_spans=all_spans,
+        unique_lines=unique_lines,
+        parcel_polys_clean=parcel_polys_clean,
+        open_space_polys=open_space_polys,
+        extracted_site_boundary=extracted_site_boundary,
+        infrastructure_roads=infrastructure_roads,
+        infrastructure_open_spaces=infrastructure_open_spaces,
+        is_inside_table_fn=is_inside_table,
+        pts_per_sqm=pts_per_sqm,
+        pts_per_ft=pts_per_ft,
+        pts_per_m=pts_per_m,
+        cx_origin=cx_origin,
+        cy_origin=cy_origin,
+        page_width=page_width,
+        page_height=page_height,
+        source_document=source_doc_name,
+        doc_type=doc_class["documentType"],
+        is_calibrated=is_calibrated,
+        raster_color_regions=raster_color_regions,
+    )
+
+    plot_extraction_method = (
+        "RASTER_CONTOUR" if doc_class["documentType"] in ("RASTER_PDF", "RASTER_IMAGE")
+        else ("HYBRID_FUSION" if doc_class["documentType"] == "HYBRID_PDF" else "VECTOR_PATH")
+    )
+
+    plot_geojson_features = [
+        build_geojson_feature(
+            feature_id=p["plotId"],
+            entity_type=p.get("entityType", "PLOT"),
+            geometry_type="Polygon",
+            canonical_coordinates=[p["canonicalGeometry"]],
+            source_document=source_doc_name,
+            source_page=p.get("sourcePdfPage", 1),
+            extraction_method=plot_extraction_method,
+            confidence=0.98 if p["verificationStatus"] == "VERIFIED" else (0.78 if is_calibrated else 0.65),
+            verification_status=p["verificationStatus"],
+            labels=[p["rawLabel"]] if p.get("rawLabel") else [p["plotNumber"]],
+            measurements={
+                "rawAreaPt2": p.get("rawAreaPt2"),
+                **({
+                    "areaSqm": p["officialAreaSqm"] or p["calculatedAreaSqm"],
+                    "areaSqft": p["officialAreaSqft"] or p["calculatedAreaSqft"],
+                    "calculatedAreaSqm": p["calculatedAreaSqm"],
+                    "calculatedAreaSqft": p["calculatedAreaSqft"],
+                    "lengthFt": p.get("length"),
+                    "widthFt": p.get("width"),
+                } if is_calibrated else {}),
+            },
+            measurement_state=p.get("measurementState", "UNCALIBRATED"),
+            source_coordinates=[p["polygonGeometry"]],
+            extra_properties={
+                "plotNumber": p["plotNumber"],
+                "areaSqm": p["officialAreaSqm"],
+                "areaSqft": p["officialAreaSqft"],
+            },
+        )
+        for p in matched_plots
+    ]
+
+    all_geojson_features = plot_geojson_features + extra_geojson_features
+    road_poly_objs = [
+        Polygon(r["coordinates"], r["interiors"]) if r.get("interiors") else Polygon(r["coordinates"])
+        for r in infrastructure_roads if len(r.get("coordinates", [])) >= 4
+    ]
+    validation_report = validate_all_features(all_geojson_features, plot_polygons, road_poly_objs)
+
+    ocr_caps = get_ocr_capabilities()
+    if not ocr_engines_used:
+        ocr_status = "NOT_NEEDED"
+    elif any("OCR_UNAVAILABLE" in e for e in ocr_engines_used):
+        ocr_status = "OCR_UNAVAILABLE"
+    elif any("OCR_PARTIAL" in e for e in ocr_engines_used):
+        ocr_status = "OCR_PARTIAL"
+    elif any("OCR_SUCCESS" in e for e in ocr_engines_used):
+        ocr_status = "NO_TEXT_DETECTED" if any("NO_TEXT_DETECTED" in e for e in ocr_engines_used) else "OCR_SUCCESS"
+        if any("NO_TEXT_DETECTED" in e for e in ocr_engines_used):
+            ocr_status = "OCR_PARTIAL"
+    elif any("NO_TEXT_DETECTED" in e for e in ocr_engines_used):
+        ocr_status = "NO_TEXT_DETECTED"
+    else:
+        ocr_status = "OCR_PARTIAL"
+
+    if ocr_status == "OCR_UNAVAILABLE" and doc_class["documentType"] in ("RASTER_PDF", "RASTER_IMAGE"):
+        doc_class["status"] = "OCR_UNAVAILABLE_GEOMETRY_ONLY"
+
+    table_area_sum_sqm = round(sum(official_table_map.values()), 2) if official_table_map else 0.0
+    table_total_discrepancy_sqm = (
+        round(abs(declared_table_total_sqm - table_area_sum_sqm), 2)
+        if (declared_table_total_sqm is not None and official_table_map)
+        else None
+    )
+    source_discrepancies = []
+    for p in matched_plots:
+        if p["verificationStatus"] == "GEOMETRY_MISMATCH":
+            source_discrepancies.append({
+                "type": "GEOMETRY_MISMATCH",
+                "plotId": p["plotId"],
+                "plotNumber": p["plotNumber"],
+                "sourceDocument": source_doc_name,
+                "sourcePage": p.get("sourcePdfPage", 1),
+                "calculatedAreaSqm": p["calculatedAreaSqm"],
+                "officialAreaSqm": p["officialAreaSqm"],
+                "differenceSqm": p["areaDifferenceSqm"],
+            })
+    for m_id in missing_plot_ids:
+        source_discrepancies.append({
+            "type": "MISSING_FROM_GEOMETRY",
+            "plotId": f"Entity-{m_id}",
+            "plotNumber": str(m_id),
+            "sourceDocument": source_doc_name,
+            "officialAreaSqm": official_table_map.get(m_id),
+        })
+    if table_total_discrepancy_sqm is not None and table_total_discrepancy_sqm > 1.0:
+        source_discrepancies.append({
+            "type": "SCHEDULE_TOTAL_DISCREPANCY",
+            "sourceDocument": source_doc_name,
+            "declaredTableTotalSqm": declared_table_total_sqm,
+            "tableRecordsSumSqm": table_area_sum_sqm,
+            "differenceSqm": table_total_discrepancy_sqm,
+        })
+
+    source_document_validation = {
+        "status": "UNCALIBRATED" if not is_calibrated else ("DISCREPANCIES_FOUND" if source_discrepancies else "VERIFIED"),
+        "tableRecordsCount": len(official_table_map),
+        "tableRecordsSumSqm": table_area_sum_sqm,
+        "declaredTableTotalSqm": declared_table_total_sqm,
+        "tableTotalDiscrepancySqm": table_total_discrepancy_sqm,
+        "discrepancyCount": len(source_discrepancies),
+        "discrepancies": source_discrepancies,
+    }
 
     forensic_report = {
-        "documentName": os.path.basename(pdf_path),
+        "documentName": source_doc_name,
         "fileSizeBytes": file_size_bytes,
         "documentType": doc_class["documentType"],
         "documentClassification": doc_class,
+        "ocrCapabilities": ocr_caps,
+        "ocrStatus": ocr_status,
+        "ocrEnginesUsed": sorted([e for e in ocr_engines_used if e]),
+        "sourceDocumentValidation": source_document_validation,
         "pageCount": page_count,
         "pageDimensionsPt": {"width": page_width, "height": page_height},
         "rawSegmentsExtracted": len(raw_segments),
@@ -1299,62 +1612,102 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
         "unmatchedPolygonsCount": len(unmatched_polygons),
         "missingPlotIdsInSource": missing_plot_ids,
         "explicitlyExcludedPlots": explicitly_excluded,
-        "duplicateIdsFound": [],
+        "duplicateIdsFound": validation_report["duplicateIds"],
         "geometryMismatchCount": len([p for p in matched_plots if p["verificationStatus"] == "GEOMETRY_MISMATCH"]),
         "verifiedPlotsCount": len([p for p in matched_plots if p["verificationStatus"] == "VERIFIED"]),
         "overlapCount": len(overlap_pairs),
         "totalOverlapAreaSqft": round(total_overlap_area_sqft, 2),
         "totalOverlapAreaSqm": round(total_overlap_area_sqm, 2),
         "overlapPairs": overlap_pairs,
+        "validationReport": validation_report,
+        "featureSummary": validation_report["featureCountsByType"],
         "coordinateTransformation": {
             "origin": [round(cx_origin, 2), round(cy_origin, 2)],
-            "scaleMethod": "TABLE_SCHEDULE_CALIBRATION",
-            "ptsPerSqm": round(pts_per_sqm, 4),
-            "ptsPerFt": round(pts_per_ft, 4),
-            "ptsPerM": round(pts_per_m, 4),
-            "units": "meters",
+            "calibrationStatus": calibration_status,
+            "isCalibrated": is_calibrated,
+            "scaleMethod": scale_method,
+            "ptsPerSqm": round(pts_per_sqm, 4) if is_calibrated else None,
+            "ptsPerFt": round(pts_per_ft, 4) if is_calibrated else None,
+            "ptsPerM": round(pts_per_m, 4) if is_calibrated else None,
+            "units": "meters" if is_calibrated else "uncalibrated_source_units",
             "spatialIndexing": "STRtree"
         },
+        "calibrationStatus": calibration_status,
         "secondaryAudit": pdfplumber_audit,
-        "canPublish": len(missing_plot_ids) == 0 and len(overlap_pairs) == 0 and len([p for p in matched_plots if p["verificationStatus"] == "GEOMETRY_MISMATCH"]) == 0
+        "canPublish": is_calibrated and len(missing_plot_ids) == 0 and len(overlap_pairs) == 0 and len([p for p in matched_plots if p["verificationStatus"] == "GEOMETRY_MISMATCH"]) == 0
     }
 
-    # Canonical GeoJSON FeatureCollection Output
+    # Internal Local Projected FeatureCollection (for 2D/3D renderer; explicitly NOT RFC 7946 WGS84)
     geoJsonFeatureCollection = {
         "type": "FeatureCollection",
         "metadata": {
-            "layoutId": f"LAYOUT-{os.path.basename(pdf_path)}",
+            "layoutId": f"LAYOUT-{source_doc_name}",
+            "sourceDocument": source_doc_name,
             "sourceFileType": doc_class["documentType"],
+            "crsStandard": "LOCAL_PROJECTED_METERS" if is_calibrated else "LOCAL_UNCALIBRATED_UNITS",
+            "rfc7946Compliant": False,
             "coordinateSystem": "LOCAL_PROJECTED",
-            "units": "meters",
+            "units": "meters" if is_calibrated else "uncalibrated_source_units",
+            "internalGeometryContract": {
+                "coordinateSystem": "LOCAL_PROJECTED",
+                "units": "meters" if is_calibrated else "uncalibrated_source_units",
+                "axes": ["east", "north"],
+                "originSourcePt": [round(cx_origin, 2), round(cy_origin, 2)],
+                "note": "Internal local projected coordinates for 2D/3D renderer; use rfc7946GeoJsonFeatureCollection for WGS84 RFC 7946 export."
+            },
             "origin": [round(cx_origin, 2), round(cy_origin, 2)],
+            "calibrationStatus": calibration_status,
             "scaleProvenance": {
-                "source": "TABLE_SCHEDULE_CALIBRATION",
-                "ptsPerSqm": round(pts_per_sqm, 4),
-                "ptsPerFt": round(pts_per_ft, 4),
-                "ptsPerM": round(pts_per_m, 4),
-                "units": "meters"
-            }
+                "source": scale_method,
+                "isCalibrated": is_calibrated,
+                "ptsPerSqm": round(pts_per_sqm, 4) if is_calibrated else None,
+                "ptsPerFt": round(pts_per_ft, 4) if is_calibrated else None,
+                "ptsPerM": round(pts_per_m, 4) if is_calibrated else None,
+                "units": "meters" if is_calibrated else "uncalibrated_source_units"
+            },
+            "featureCountsByType": validation_report["featureCountsByType"],
+            "totalFeatures": len(all_geojson_features)
         },
-        "features": [
-            {
-                "type": "Feature",
-                "id": p["plotId"],
-                "geometry": {
-                    "type": "Polygon",
-                    "coordinates": [p["canonicalGeometry"]]
-                },
-                "properties": {
-                    "entity_type": p.get("entityType", "PLOT"),
-                    "entityType": p.get("entityType", "PLOT"),
-                    "plotNumber": p["plotNumber"],
-                    "areaSqm": p["officialAreaSqm"],
-                    "areaSqft": p["officialAreaSqft"],
-                    "verificationStatus": p["verificationStatus"]
-                }
-            } for p in matched_plots
-        ]
+        "features": all_geojson_features
     }
+
+    # RFC 7946 WGS84 export is produced ONLY when valid georeferencing is available
+    anchor_lat = None
+    anchor_lon = None
+    if isinstance(georeference, dict) and georeference.get("anchorLat") is not None and georeference.get("anchorLon") is not None:
+        try:
+            anchor_lat = float(georeference["anchorLat"])
+            anchor_lon = float(georeference["anchorLon"])
+        except (ValueError, TypeError):
+            anchor_lat, anchor_lon = None, None
+    elif os.environ.get("CADASTRAL_ANCHOR_LAT") and os.environ.get("CADASTRAL_ANCHOR_LON"):
+        try:
+            anchor_lat = float(os.environ["CADASTRAL_ANCHOR_LAT"])
+            anchor_lon = float(os.environ["CADASTRAL_ANCHOR_LON"])
+        except (ValueError, TypeError):
+            anchor_lat, anchor_lon = None, None
+
+    is_georeferenced = (
+        is_calibrated
+        and anchor_lat is not None
+        and anchor_lon is not None
+        and -90.0 <= anchor_lat <= 90.0
+        and -180.0 <= anchor_lon <= 180.0
+    )
+
+    geoJsonFeatureCollection["metadata"]["rfc7946ExportStatus"] = (
+        "EXPORTED_WGS84" if is_georeferenced else "NOT_GEOREFERENCED"
+    )
+    rfc7946_geojson = (
+        export_rfc7946_geojson(
+            geoJsonFeatureCollection,
+            anchor_lat=anchor_lat,
+            anchor_lon=anchor_lon,
+            georeferenced=True,
+        )
+        if is_georeferenced
+        else None
+    )
 
     return {
         "forensicReport": forensic_report,
@@ -1362,10 +1715,12 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
         "matchedPlots": matched_plots,
         "unmatchedPolygons": unmatched_polygons,
         "geoJsonFeatureCollection": geoJsonFeatureCollection,
+        "rfc7946GeoJsonFeatureCollection": rfc7946_geojson,
         "infrastructureGeometry": {
             "roads": infrastructure_roads,
             "openSpaces": infrastructure_open_spaces,
-            "siteBoundary": extracted_site_boundary
+            "siteBoundary": extracted_site_boundary,
+            **extra_infra,
         },
         "bounds": {
             "minX": 0,
@@ -1374,6 +1729,9 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5):
             "maxY": page_height
         }
     }
+
+
+parse_cadastral_document = parse_cadastral_pdf
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
