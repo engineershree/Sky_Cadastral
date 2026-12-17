@@ -220,7 +220,9 @@ export async function parseCadastralDocument(inputBufferOrPath) {
 
 function _executePythonExtractor(targetPdfPath, tempFilePath) {
   const scriptPath = path.join(__dirname, 'cadastral_extractor.py');
-  const pythonCandidates = process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python'];
+  const envPython = process.env.CADASTRAL_PYTHON_BIN ? [process.env.CADASTRAL_PYTHON_BIN] : [];
+  const defaultCandidates = process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python'];
+  const pythonCandidates = [...new Set([...envPython, ...defaultCandidates])];
 
   const cleanup = () => {
     if (tempFilePath && fs.existsSync(tempFilePath)) {

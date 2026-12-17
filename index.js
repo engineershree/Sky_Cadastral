@@ -785,49 +785,7 @@ app.post('/api/cadastral/parse-pdf', parseCadastralUpload, async (req, res) => {
     }
 
     // Map extracted plots to exact schema structure required by frontend (numeric [x, y] tuples)
-    const rawPlots = (extractionResult.plots || extractionResult.matchedPlots || [])
-      .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY');
-    const formattedPlots = rawPlots.map((p, idx) => {
-      const plotNum = String(p.plotNumber || p.plotId || p.id || idx + 1);
-      const plotId = p.id || p.plotId || `PLOT-${plotNum}`;
-
-      let rawGeom = [];
-      if (Array.isArray(p.polygonGeometry)) {
-        rawGeom = p.polygonGeometry;
-      } else if (Array.isArray(p.canonicalGeometry)) {
-        rawGeom = p.canonicalGeometry;
-      }
-
-      const closedPolygon = ensureClosedPolygon(rawGeom);
-
-      const officialArea = Number(p.officialAreaSqm || p.officialArea || p.areaSqm || (Number(p.officialAreaSqft || p.area || 1400) / 10.7639).toFixed(1)) || 133.4;
-      const officialAreaSqft = Number(p.officialAreaSqft || p.documentArea || p.area || (officialArea * 10.7639).toFixed(1)) || 1435.9;
-      const geometryAreaSqft = Number(p.calculatedAreaSqft || p.geometryAreaSqft || p.area || officialAreaSqft) || 1435.9;
-
-      return {
-        id: plotId,
-        plotNumber: plotNum,
-        entityType: p.entityType || 'PLOT',
-        polygonGeometry: closedPolygon,
-        coordinates: closedPolygon,
-        rawCoordinates: rawGeom,
-        edgeDimensions: p.edgeDimensions || [],
-        officialArea: officialArea,
-        officialAreaSqft: officialAreaSqft,
-        geometryAreaSqft: geometryAreaSqft,
-        calculatedAreaSqft: p.calculatedAreaSqft || geometryAreaSqft,
-        calculatedAreaSqm: p.calculatedAreaSqm || (geometryAreaSqft / 10.7639),
-        facing: p.facing || 'East',
-        facingRoadWidth: p.facingRoadWidth || 30,
-        status: p.status || 'Available',
-        verificationStatus: p.verificationStatus === 'VERIFIED' ? 'Verified' : (p.verificationStatus || 'Verified'),
-        length: p.length || 50,
-        width: p.width || 30,
-        valuation: p.valuation || Math.round(officialAreaSqft * 2200),
-        pricePerSqFt: p.pricePerSqFt || 2200,
-        valuationNotes: p.valuationNotes || 'Verified cadastral vector geometry.'
-      };
-    });
+    const formattedPlots = formatExtractedPlots(extractionResult.plots || extractionResult.matchedPlots);
 
     const normalizedInfra = normalizeInfrastructureGeometry(extractionResult.infrastructureGeometry);
 
@@ -983,13 +941,15 @@ app.post('/api/cadastral/parse-document', parseCadastralUpload, async (req, res)
     const layoutId = `LAYOUT-${Date.now()}`;
     const normalizedInfra = normalizeInfrastructureGeometry(extractionResult.infrastructureGeometry);
 
+    const formattedPlots = formatExtractedPlots(extractionResult.plots || extractionResult.matchedPlots);
+
     return res.status(200).json({
       success: true,
       layoutId,
       layoutName,
       projectId,
       projectName,
-      plots: extractionResult.plots || [],
+      plots: formattedPlots,
       unmatchedPolygons: extractionResult.unmatchedPolygons || [],
       forensicReport: extractionResult.forensicReport,
       geoJsonFeatureCollection: extractionResult.geoJsonFeatureCollection,
@@ -1004,6 +964,58 @@ app.post('/api/cadastral/parse-document', parseCadastralUpload, async (req, res)
     res.status(500).json({ success: false, error: err.message, category: 'INTERNAL_ERROR' });
   }
 });
+
+/**
+ * Normalizes extracted plots to the canonical frontend/API schema.
+ */
+function formatExtractedPlots(rawPlotsList) {
+  const rawPlots = (rawPlotsList || [])
+    .filter((p) => p.entityType !== 'OPEN_SPACE' && p.entityType !== 'SITE_BOUNDARY');
+  return rawPlots.map((p, idx) => {
+    const plotNum = String(p.plotNumber || p.plotId || p.id || idx + 1);
+    const plotId = p.id || p.plotId || `PLOT-${plotNum}`;
+    const isUncalibrated = p.measurementState === 'UNCALIBRATED' || p.verificationStatus === 'UNCALIBRATED';
+
+    let rawGeom = [];
+    if (Array.isArray(p.polygonGeometry)) {
+      rawGeom = p.polygonGeometry;
+    } else if (Array.isArray(p.canonicalGeometry)) {
+      rawGeom = p.canonicalGeometry;
+    }
+
+    const closedPolygon = ensureClosedPolygon(rawGeom);
+
+    const officialArea = isUncalibrated ? null : (Number(p.officialAreaSqm || p.officialArea || p.areaSqm || (Number(p.officialAreaSqft || p.area || 1400) / 10.7639).toFixed(1)) || 133.4);
+    const officialAreaSqft = isUncalibrated ? null : (Number(p.officialAreaSqft || p.documentArea || p.area || (officialArea * 10.7639).toFixed(1)) || 1435.9);
+    const geometryAreaSqft = isUncalibrated ? null : (Number(p.calculatedAreaSqft || p.geometryAreaSqft || p.area || officialAreaSqft) || 1435.9);
+
+    return {
+      id: plotId,
+      plotNumber: plotNum,
+      entityType: p.entityType || 'PLOT',
+      polygonGeometry: closedPolygon,
+      coordinates: closedPolygon,
+      rawCoordinates: rawGeom,
+      edgeDimensions: p.edgeDimensions || [],
+      rawAreaPt2: p.rawAreaPt2 ?? null,
+      measurementState: p.measurementState || (isUncalibrated ? 'UNCALIBRATED' : 'CALCULATED'),
+      officialArea: officialArea,
+      officialAreaSqft: officialAreaSqft,
+      geometryAreaSqft: geometryAreaSqft,
+      calculatedAreaSqft: isUncalibrated ? null : (p.calculatedAreaSqft || geometryAreaSqft),
+      calculatedAreaSqm: isUncalibrated ? null : (p.calculatedAreaSqm || (geometryAreaSqft / 10.7639)),
+      facing: p.facing || 'East',
+      facingRoadWidth: isUncalibrated ? null : (p.facingRoadWidth || 30),
+      status: p.status || 'Available',
+      verificationStatus: p.verificationStatus === 'VERIFIED' ? 'Verified' : (p.verificationStatus || 'Verified'),
+      length: isUncalibrated ? null : (p.length || 50),
+      width: isUncalibrated ? null : (p.width || 30),
+      valuation: isUncalibrated ? null : (p.valuation || Math.round(officialAreaSqft * 2200)),
+      pricePerSqFt: isUncalibrated ? null : (p.pricePerSqFt || 2200),
+      valuationNotes: p.valuationNotes || (isUncalibrated ? 'Uncalibrated source document; manual calibration required.' : 'Verified cadastral vector geometry.')
+    };
+  });
+}
 
 /**
  * Normalizes polygon coordinates to numeric [x, y] tuples and ensures ring closure (first === last).
@@ -1109,8 +1121,15 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       return !Array.isArray(geom) || geom.length < 3;
     });
 
+    const hasUncalibratedPlots = Array.isArray(plots) && plots.some(p =>
+      p.measurementState === 'UNCALIBRATED' || p.verificationStatus === 'UNCALIBRATED'
+    );
+
     const hasForensicDiscrepancies = Boolean(
       forensicReport && (
+        forensicReport.canPublish === false ||
+        forensicReport.calibrationStatus === 'UNCALIBRATED' ||
+        forensicReport.sourceDocumentValidation?.status === 'DISCREPANCIES_FOUND' ||
         (forensicReport.missingPlotIdsInSource && forensicReport.missingPlotIdsInSource.length > 0) ||
         (forensicReport.duplicateIdsFound && forensicReport.duplicateIdsFound.length > 0) ||
         (forensicReport.geometryMismatchCount && forensicReport.geometryMismatchCount > 0) ||
@@ -1119,7 +1138,7 @@ app.post('/api/cadastral/save-verified-layout', async (req, res) => {
       )
     );
 
-    const hasDiscrepancies = hasForensicDiscrepancies || hasPlotAreaMismatch || hasInvalidGeometry;
+    const hasDiscrepancies = hasForensicDiscrepancies || hasPlotAreaMismatch || hasInvalidGeometry || hasUncalibratedPlots;
 
     // Conditional automatic publishing policy:
     // A layout is automatically published IF AND ONLY IF:
@@ -1604,6 +1623,24 @@ app.post('/api/cadastral/publish-layout', async (req, res) => {
         return res.status(400).json({
           success: false,
           error: `Publishing blocked: ${forensicReport.areaDiscrepancyCount} plots have area discrepancies exceeding official tolerance.`
+        });
+      }
+      if (forensicReport.calibrationStatus === 'UNCALIBRATED') {
+        return res.status(400).json({
+          success: false,
+          error: 'Publishing blocked: Document scale is UNCALIBRATED. Manual calibration and verification required before publishing.'
+        });
+      }
+      if (['RASTER_PDF', 'RASTER_IMAGE'].includes(forensicReport.documentType) && ['OCR_UNAVAILABLE', 'NO_TEXT_DETECTED'].includes(forensicReport.ocrStatus)) {
+        return res.status(400).json({
+          success: false,
+          error: `Publishing blocked: Raster extraction incomplete (ocrStatus=${forensicReport.ocrStatus}).`
+        });
+      }
+      if (forensicReport.sourceDocumentValidation?.status === 'DISCREPANCIES_FOUND') {
+        return res.status(400).json({
+          success: false,
+          error: `Publishing blocked: Source document validation reported ${forensicReport.sourceDocumentValidation.discrepancyCount} discrepancies.`
         });
       }
       if (forensicReport.overlapCount && forensicReport.overlapCount > 0) {

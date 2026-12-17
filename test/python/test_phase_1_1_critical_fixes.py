@@ -152,6 +152,26 @@ class TestPhase11CriticalFixes(unittest.TestCase):
             self.assertEqual(len(spans_part), 2)
             self.assertEqual(eng_part, "TESSERACT_OCR:OCR_PARTIAL")
 
+    def test_publishing_safety_vector_vs_raster_ocr_unavailable(self):
+        # 1. Vector PDF with verified table & 0 discrepancies must remain publishable even if OCR is unavailable
+        master_pdf = os.path.join(PROJECT_ROOT, "master_cadastral_layout_30plots.pdf")
+        with mock.patch("cadastral_extractor.get_ocr_capabilities", return_value={"available": False, "engine": "NONE", "status": "OCR_UNAVAILABLE"}):
+            res_vec = parse_cadastral_pdf(master_pdf)
+            self.assertEqual(res_vec["forensicReport"]["ocrStatus"], "NOT_NEEDED")
+            self.assertTrue(res_vec["forensicReport"]["canPublish"])
+
+        # 2. Raster image with OCR_UNAVAILABLE must NOT be publishable even with manual calibration
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = os.path.join(tmp, "raster_block.png")
+            img = np.full((300, 400, 3), 255, dtype=np.uint8)
+            cv2.rectangle(img, (40, 40), (200, 200), (0, 0, 0), 3)
+            cv2.imwrite(png_path, img)
+            with mock.patch("cadastral_extractor.run_ocr_on_image", return_value=([], "OCR_UNAVAILABLE")), \
+                 mock.patch("cadastral_extractor.get_ocr_capabilities", return_value={"available": False, "engine": "NONE", "status": "OCR_UNAVAILABLE"}):
+                res_ras = parse_cadastral_pdf(png_path, calibration={"ptsPerSqm": 10.0})
+                self.assertEqual(res_ras["forensicReport"]["ocrStatus"], "OCR_UNAVAILABLE")
+                self.assertFalse(res_ras["forensicReport"]["canPublish"])
+
 
 if __name__ == "__main__":
     unittest.main()

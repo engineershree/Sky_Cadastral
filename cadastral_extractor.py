@@ -1584,6 +1584,16 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5, calibra
         "discrepancies": source_discrepancies,
     }
 
+    is_raster_doc = doc_class["documentType"] in ("RASTER_PDF", "RASTER_IMAGE")
+    raster_ocr_ok = (not is_raster_doc) or (ocr_status in ("OCR_SUCCESS", "OCR_PARTIAL"))
+    can_publish = (
+        is_calibrated
+        and raster_ocr_ok
+        and len(missing_plot_ids) == 0
+        and len(overlap_pairs) == 0
+        and len([p for p in matched_plots if p["verificationStatus"] == "GEOMETRY_MISMATCH"]) == 0
+    )
+
     forensic_report = {
         "documentName": source_doc_name,
         "fileSizeBytes": file_size_bytes,
@@ -1634,7 +1644,7 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5, calibra
         },
         "calibrationStatus": calibration_status,
         "secondaryAudit": pdfplumber_audit,
-        "canPublish": is_calibrated and len(missing_plot_ids) == 0 and len(overlap_pairs) == 0 and len([p for p in matched_plots if p["verificationStatus"] == "GEOMETRY_MISMATCH"]) == 0
+        "canPublish": can_publish
     }
 
     # Internal Local Projected FeatureCollection (for 2D/3D renderer; explicitly NOT RFC 7946 WGS84)
