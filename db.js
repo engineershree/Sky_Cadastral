@@ -64,13 +64,13 @@ function handleMemoryQuery(text, params) {
   const sql = text.trim();
 
   // 1. SELECT COUNT(*) FROM ...
-  if (sql.includes('SELECT COUNT(*) FROM layouts')) {
+  if (sql.startsWith('SELECT COUNT(*) FROM layouts')) {
     return { rows: [{ count: memoryStore.layouts.size }] };
   }
-  if (sql.includes('SELECT COUNT(*) FROM plots')) {
+  if (sql.startsWith('SELECT COUNT(*) FROM plots')) {
     return { rows: [{ count: memoryStore.plots.size }] };
   }
-  if (sql.includes('SELECT COUNT(*) FROM projects')) {
+  if (sql.startsWith('SELECT COUNT(*) FROM projects')) {
     return { rows: [{ count: memoryStore.projects.size }] };
   }
   if (sql.includes('SELECT NOW()')) {
@@ -211,7 +211,12 @@ function handleMemoryQuery(text, params) {
     return { rows: matched };
   }
 
-  // 8. SELECT ... FROM layouts WHERE status = 'Published'
+  // 8. SELECT ... FROM layouts WHERE id = $1
+  if (sql.includes('FROM layouts') && sql.includes('WHERE l.id = $1')) {
+    const layout = memoryStore.layouts.get(params[0]);
+    return { rows: layout ? [layout] : [] };
+  }
+  // 8b. SELECT ... FROM layouts WHERE status = 'Published'
   if (sql.includes('FROM layouts WHERE status') || sql.includes('FROM layouts')) {
     return { rows: Array.from(memoryStore.layouts.values()) };
   }

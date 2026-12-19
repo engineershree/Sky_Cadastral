@@ -28,6 +28,7 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+app.disable('x-powered-by');
 
 // Trust reverse proxy (Render Cloudflare / Load Balancer) for reliable client IP resolution
 app.set('trust proxy', 1);
@@ -35,7 +36,28 @@ app.set('trust proxy', 1);
 const storage = multer.memoryStorage();
 const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024, files: 1 } }); // 50MB max in-memory
 
-app.use(cors({ origin: true, credentials: true }));
+const configuredOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    if (configuredOrigins.includes(origin)) return callback(null, true);
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return callback(null, true);
+    if (/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(onrender\.com|vercel\.app)$/i.test(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true
+}));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '50mb' }));
@@ -507,7 +529,7 @@ app.post('/api/payments/verify-payment', async (req, res) => {
 });
 
 // GET /api/notifications - Return Admin Notifications
-app.get('/api/notifications', async (req, res) => {
+app.get('/api/notifications', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50').catch(() => ({ rows: [] }));
     const combined = rows.length > 0 ? rows : adminNotifications;
@@ -519,7 +541,7 @@ app.get('/api/notifications', async (req, res) => {
 
 
 // 2. POST /api/layouts/upload - Upload PDF Layout & Extract Plots into Neon DB
-app.post('/api/layouts/upload', upload.single('pdfFile'), async (req, res) => {
+app.post('/api/layouts/upload', requireAdminAuth, upload.single('pdfFile'), async (req, res) => {
   try {
     const { projectId, projectName, layoutName } = req.body;
     let pdfBuffer;
@@ -3071,7 +3093,7 @@ app.post('/api/projects', handleCreateAreaOrProject);
 app.post('/api/areas', handleCreateAreaOrProject);
 
 // 11. GET /api/bookings - List Admin Bookings
-app.get('/api/bookings', async (req, res) => {
+app.get('/api/bookings', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM bookings ORDER BY created_at DESC');
     res.json(rows);
@@ -3081,7 +3103,7 @@ app.get('/api/bookings', async (req, res) => {
 });
 
 // 12. GET /api/revenue & POST /api/revenue - Revenue Transactions
-app.get('/api/revenue', async (req, res) => {
+app.get('/api/revenue', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM revenue_transactions ORDER BY created_at DESC');
     res.json(rows);
@@ -3090,7 +3112,7 @@ app.get('/api/revenue', async (req, res) => {
   }
 });
 
-app.post('/api/revenue', async (req, res) => {
+app.post('/api/revenue', requireAdminAuth, async (req, res) => {
   try {
     const { plotNumber, customerName, type, amount, paymentStatus, paymentType, note } = req.body;
     const id = `REV-${Date.now()}`;
@@ -3109,7 +3131,7 @@ app.post('/api/revenue', async (req, res) => {
 });
 
 // 13. GET /api/expenses & POST /api/expenses - Expenses Diary
-app.get('/api/expenses', async (req, res) => {
+app.get('/api/expenses', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM expenses ORDER BY created_at DESC');
     res.json(rows);
@@ -3118,7 +3140,7 @@ app.get('/api/expenses', async (req, res) => {
   }
 });
 
-app.post('/api/expenses', async (req, res) => {
+app.post('/api/expenses', requireAdminAuth, async (req, res) => {
   try {
     const { category, description, amount, note } = req.body;
     const id = `EXP-${Date.now()}`;
@@ -3138,7 +3160,7 @@ app.post('/api/expenses', async (req, res) => {
 
 // 13b. DAILY DIARY REST API ENDPOINTS
 // GET /api/diary - List all daily diary entries
-app.get('/api/diary', async (req, res) => {
+app.get('/api/diary', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM diary_entries ORDER BY entry_date DESC');
     const mapped = {};
@@ -3155,7 +3177,7 @@ app.get('/api/diary', async (req, res) => {
 });
 
 // GET /api/diary/:date - Fetch diary entry for a specific date
-app.get('/api/diary/:date', async (req, res) => {
+app.get('/api/diary/:date', requireAdminAuth, async (req, res) => {
   try {
     const { date } = req.params;
     const { rows } = await query('SELECT * FROM diary_entries WHERE entry_date = $1', [date]);
@@ -3174,7 +3196,7 @@ app.get('/api/diary/:date', async (req, res) => {
 });
 
 // PUT /api/diary/:date - Upsert diary notes & tasks for a specific date
-app.put('/api/diary/:date', async (req, res) => {
+app.put('/api/diary/:date', requireAdminAuth, async (req, res) => {
   try {
     const { date } = req.params;
     const { notes, tasks } = req.body;
@@ -3208,7 +3230,7 @@ app.put('/api/diary/:date', async (req, res) => {
 });
 
 // POST /api/diary/:date/tasks - Add a task for a date
-app.post('/api/diary/:date/tasks', async (req, res) => {
+app.post('/api/diary/:date/tasks', requireAdminAuth, async (req, res) => {
   try {
     const { date } = req.params;
     const { taskText } = req.body;
@@ -3249,7 +3271,7 @@ app.post('/api/diary/:date/tasks', async (req, res) => {
 });
 
 // PUT /api/diary/:date/tasks/:taskId - Toggle task completion status
-app.put('/api/diary/:date/tasks/:taskId', async (req, res) => {
+app.put('/api/diary/:date/tasks/:taskId', requireAdminAuth, async (req, res) => {
   try {
     const { date, taskId } = req.params;
     const { rows } = await query('SELECT * FROM diary_entries WHERE entry_date = $1', [date]);
@@ -3293,7 +3315,7 @@ app.put('/api/diary/:date/tasks/:taskId', async (req, res) => {
 });
 
 // DELETE /api/diary/:date/tasks/:taskId - Delete task
-app.delete('/api/diary/:date/tasks/:taskId', async (req, res) => {
+app.delete('/api/diary/:date/tasks/:taskId', requireAdminAuth, async (req, res) => {
   try {
     const { date, taskId } = req.params;
     const { rows } = await query('SELECT * FROM diary_entries WHERE entry_date = $1', [date]);
@@ -3327,7 +3349,7 @@ app.delete('/api/diary/:date/tasks/:taskId', async (req, res) => {
 
 // 13c. SYSTEM SETTINGS REST API ENDPOINTS
 // GET /api/settings - Fetch all system settings (letterhead, profile, config)
-app.get('/api/settings', async (req, res) => {
+app.get('/api/settings', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM system_settings');
     const settingsMap = {};
@@ -3341,7 +3363,7 @@ app.get('/api/settings', async (req, res) => {
 });
 
 // POST /api/settings - Save or update system setting by key
-app.post('/api/settings', async (req, res) => {
+app.post('/api/settings', requireAdminAuth, async (req, res) => {
   try {
     const { key, value } = req.body;
     const settingKey = key || 'letterhead';
@@ -3368,7 +3390,7 @@ app.post('/api/settings', async (req, res) => {
 });
 
 // 14. GET /api/dashboard/stats - Real-Time Aggregate Stats from SQL
-app.get('/api/dashboard/stats', async (req, res) => {
+app.get('/api/dashboard/stats', requireAdminAuth, async (req, res) => {
   try {
     const plotsCount = await query('SELECT COUNT(*) FROM plots');
     const layoutsCount = await query('SELECT COUNT(*) FROM layouts');
@@ -3398,7 +3420,7 @@ app.get('/api/dashboard/stats', async (req, res) => {
 });
 
 // 15. GET /api/audit-logs - Fetch Audit Trail History
-app.get('/api/audit-logs', async (req, res) => {
+app.get('/api/audit-logs', requireAdminAuth, async (req, res) => {
   try {
     const { rows } = await query('SELECT * FROM plot_audit_logs ORDER BY changed_at DESC LIMIT 50');
     res.json(rows);
@@ -3523,7 +3545,7 @@ app.delete('/api/plots/:id', async (req, res) => {
 });
 
 // 19. PUT /api/bookings/:id/mark-sold - Mark Booking & Plot as Sold
-app.put('/api/bookings/:id/mark-sold', async (req, res) => {
+app.put('/api/bookings/:id/mark-sold', requireAdminAuth, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -3566,7 +3588,7 @@ app.put('/api/bookings/:id/mark-sold', async (req, res) => {
 });
 
 // 20. PUT /api/bookings/:id/cancel - Cancel Booking
-app.put('/api/bookings/:id/cancel', async (req, res) => {
+app.put('/api/bookings/:id/cancel', requireAdminAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const bkRes = await query('SELECT * FROM bookings WHERE id = $1', [id]);
