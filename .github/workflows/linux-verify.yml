@@ -1,0 +1,37 @@
+name: Linux Extraction Verification
+
+on:
+  push:
+    branches: [backend]
+  workflow_dispatch:
+
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies via repository installer
+        run: bash scripts/install_python_deps.sh
+
+      - name: Install Node dependencies
+        run: npm install
+
+      - name: Verify marker file and PyMuPDF
+        run: |
+          test -s .cadastral_python_path
+          "$(cat .cadastral_python_path)" -c "import sys, fitz, pymupdf; print(sys.executable, pymupdf.__version__)"
+
+      - name: Run Python regression suite
+        run: |
+          "$(cat .cadastral_python_path)" -m pip install --no-cache-dir pytest
+          "$(cat .cadastral_python_path)" -m pytest test/python -v
+
+      - name: Run JavaScript unit, integration, and regression tests
+        run: node --test test/js/unit/pdf_parser.test.js test/js/regression/golden_city_77_plots.test.js test/js/integration/api_parse_pdf.test.js test/js/integration/universal_document_extraction.test.js test/js/integration/api_security_and_routes.test.js
