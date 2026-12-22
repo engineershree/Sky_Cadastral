@@ -208,7 +208,8 @@ export function AppProvider({ children }) {
               scaleFactor: 1.0,
               boundingWidth: Number(l.bounding_width) || 800,
               boundingHeight: Number(l.bounding_height) || 600,
-              extractedPlotsCount: l.extracted_plots_count || 0
+              extractedPlotsCount: l.extracted_plots_count || 0,
+              infrastructureGeometry: l.infrastructureGeometry || l.infrastructure_geometry || { roads: [], openSpaces: [] }
             }));
             setLayouts(mappedLayouts);
             if (mappedLayouts[0]?.id) {

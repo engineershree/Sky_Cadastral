@@ -140,7 +140,34 @@ function handleMemoryQuery(text, params) {
 
   // 4. INSERT INTO plots
   if (sql.startsWith('INSERT INTO plots')) {
-    const plot = {
+    const safeJson = (v) => {
+      if (typeof v !== 'string') return v;
+      try { return JSON.parse(v); } catch (_) { return v; }
+    };
+    const hasCalcCols = sql.includes('calculated_area_sqft');
+    const plot = hasCalcCols ? {
+      id: params[0],
+      plot_number: params[1],
+      layout_id: params[2],
+      project: params[3],
+      area: params[4],
+      unit: params[5],
+      length: params[6],
+      width: params[7],
+      document_area: params[8],
+      calculated_area_sqft: params[9],
+      calculated_area_sqm: params[10],
+      facing: params[11],
+      facing_road_width: params[12],
+      polygon_geometry: safeJson(params[13]),
+      edge_dimensions: safeJson(params[14]),
+      valuation: params[15],
+      price_per_sqft: params[16],
+      status: params[17],
+      location: params[18],
+      verification_status: params[19] || 'Verified',
+      valuation_notes: params[20]
+    } : {
       id: params[0],
       plot_number: params[1],
       layout_id: params[2],
@@ -152,8 +179,8 @@ function handleMemoryQuery(text, params) {
       document_area: params[8],
       facing: params[9],
       facing_road_width: params[10],
-      polygon_geometry: typeof params[11] === 'string' ? JSON.parse(params[11]) : params[11],
-      edge_dimensions: typeof params[12] === 'string' ? JSON.parse(params[12]) : params[12],
+      polygon_geometry: safeJson(params[11]),
+      edge_dimensions: safeJson(params[12]),
       valuation: params[13],
       price_per_sqft: params[14],
       status: params[15],
@@ -177,8 +204,8 @@ function handleMemoryQuery(text, params) {
     return { rows: [{ id: layoutId, status: 'Published' }] };
   }
 
-  // 6. SELECT ... FROM plots WHERE layout_id = $1 AND verification_status
-  if (sql.includes('FROM plots') && (sql.includes('verification_status') || sql.includes('NOT IN'))) {
+  // 6. SELECT ... FROM plots WHERE layout_id = $1 AND verification_status NOT IN (...)
+  if (sql.includes('FROM plots') && sql.includes('NOT IN')) {
     const unverified = [];
     for (const plot of memoryStore.plots.values()) {
       const statusUpper = (plot.verification_status || '').toUpperCase();
@@ -201,7 +228,7 @@ function handleMemoryQuery(text, params) {
   }
 
   // 7. SELECT ... FROM plots WHERE layout_id = $1
-  if (sql.includes('FROM plots WHERE layout_id')) {
+  if (sql.includes('FROM plots') && sql.includes('WHERE layout_id')) {
     const matched = [];
     for (const plot of memoryStore.plots.values()) {
       if (plot.layout_id === params[0]) {

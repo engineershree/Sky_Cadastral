@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '../../../');
 
-const TEST_PORT = 5094;
+const TEST_PORT = 5095;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const ADMIN_EMAIL = 'admin@skycadastral.in';
 const ADMIN_PASSWORD = 'TestSecurityPassword!2026';

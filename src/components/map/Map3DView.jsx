@@ -41,18 +41,28 @@ export default function Map3DView({ onOpenBookingModal }) {
     const width = container.clientWidth;
     const height = container.clientHeight || 550;
 
-    // Compute dynamic center & span from plot geometries
+    const rawInfra = currentLayout?.infrastructureGeometry || currentLayout?.infrastructure_geometry;
+    const currentInfra = typeof rawInfra === 'string'
+      ? (() => { try { return JSON.parse(rawInfra); } catch (_) { return {}; } })()
+      : (rawInfra || {});
+
+    // Compute dynamic center & span from plot + infrastructure geometries
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    layoutPlots.forEach((p) => {
-      if (p.polygonGeometry && Array.isArray(p.polygonGeometry)) {
-        p.polygonGeometry.forEach(([x, y]) => {
+    const expandCoords = (coords) => {
+      if (coords && Array.isArray(coords)) {
+        coords.forEach(([x, y]) => {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
         });
       }
-    });
+    };
+    layoutPlots.forEach((p) => expandCoords(p.polygonGeometry));
+    (currentInfra.roads || []).forEach((r) => expandCoords(r.coordinates));
+    (currentInfra.openSpaces || []).forEach((o) => expandCoords(o.coordinates));
+    (currentInfra.roadBoundaries || []).forEach((rb) => expandCoords(rb.coordinates));
+    if (currentInfra.siteBoundary?.coordinates) expandCoords(currentInfra.siteBoundary.coordinates);
 
     const centerX = isFinite(minX) ? (minX + maxX) / 2 : 450;
     const centerY = isFinite(minY) ? (minY + maxY) / 2 : 300;
@@ -123,6 +133,72 @@ export default function Map3DView({ onOpenBookingModal }) {
     planeMesh.position.y = -0.2;
     planeMesh.receiveShadow = true;
     scene.add(planeMesh);
+
+    // 4b. Ground-level 3D Extracted Infrastructure (Roads, Open Spaces, Site & Road Boundaries)
+    const buildShapeFromItem = (item) => {
+      const coords = item?.coordinates || item?.polygonGeometry || [];
+      if (coords.length < 3) return null;
+      const shape = new THREE.Shape();
+      coords.forEach(([px, py], idx) => {
+        const wx = (px - centerX) * scaleFactor;
+        const wz = (py - centerY) * scaleFactor;
+        if (idx === 0) shape.moveTo(wx, wz);
+        else shape.lineTo(wx, wz);
+      });
+      if (Array.isArray(item.interiors)) {
+        item.interiors.forEach((holeRing) => {
+          if (!Array.isArray(holeRing) || holeRing.length < 3) return;
+          const hole = new THREE.Path();
+          holeRing.forEach(([hx, hy], idx) => {
+            const wx = (hx - centerX) * scaleFactor;
+            const wz = (hy - centerY) * scaleFactor;
+            if (idx === 0) hole.moveTo(wx, wz);
+            else hole.lineTo(wx, wz);
+          });
+          shape.holes.push(hole);
+        });
+      }
+      return shape;
+    };
+
+    (currentInfra.roads || []).forEach((road) => {
+      const shape = buildShapeFromItem(road);
+      if (!shape) return;
+      const geom = new THREE.ExtrudeGeometry(shape, { depth: 0.15, bevelEnabled: false });
+      geom.rotateX(Math.PI / 2);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.85, metalness: 0.1 });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.y = 0.02;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+    });
+
+    (currentInfra.openSpaces || []).forEach((space) => {
+      const shape = buildShapeFromItem(space);
+      if (!shape) return;
+      const geom = new THREE.ExtrudeGeometry(shape, { depth: 0.2, bevelEnabled: false });
+      geom.rotateX(Math.PI / 2);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.75, metalness: 0.05 });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.y = 0.01;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+    });
+
+    (currentInfra.roadBoundaries || []).forEach((rb) => {
+      const pts = (rb.coordinates || []).map(([px, py]) => new THREE.Vector3((px - centerX) * scaleFactor, 0.2, (py - centerY) * scaleFactor));
+      if (pts.length < 2) return;
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+      const lineMat = new THREE.LineBasicMaterial({ color: 0x94a3b8 });
+      scene.add(new THREE.Line(lineGeo, lineMat));
+    });
+
+    if (currentInfra.siteBoundary?.coordinates?.length >= 3) {
+      const pts = currentInfra.siteBoundary.coordinates.map(([px, py]) => new THREE.Vector3((px - centerX) * scaleFactor, 0.25, (py - centerY) * scaleFactor));
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+      const lineMat = new THREE.LineBasicMaterial({ color: 0xf59e0b });
+      scene.add(new THREE.LineLoop(lineGeo, lineMat));
+    }
 
     // 5. Build 3D Plot Extrusions using EXACT 2D Polygon Coordinates!
     const plotMeshes = [];

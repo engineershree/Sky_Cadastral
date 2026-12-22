@@ -2657,10 +2657,18 @@ app.get('/api/client/plots/:plotId', async (req, res) => {
 app.get('/api/client/published-layouts', async (req, res) => {
   try {
     const { rows } = await query("SELECT * FROM layouts WHERE status = 'Published' ORDER BY uploaded_at DESC");
+    const layouts = rows.map((r) => {
+      const normalizedInfra = normalizeInfrastructureGeometry(r.infrastructure_geometry);
+      return {
+        ...r,
+        infrastructureGeometry: normalizedInfra,
+        infrastructure_geometry: normalizedInfra
+      };
+    });
     res.json({
       success: true,
-      count: rows.length,
-      layouts: rows
+      count: layouts.length,
+      layouts
     });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -1366,6 +1366,131 @@ def parse_cadastral_pdf(pdf_path, tolerance_sqm=5.0, snap_tolerance=0.5, calibra
                                 "calculatedAreaSqft": round(r_sqm * 10.7639, 2)
                             })
 
+                # Detect external/access road corridors outside site_poly formed by parallel outer road-edge lines
+                if site_poly is not None and not site_poly.is_empty:
+                    site_coords_ext = list(site_poly.exterior.coords)
+                    existing_roads_union = unary_union([Polygon(r["coordinates"]) for r in infrastructure_roads]) if infrastructure_roads else Polygon()
+                    for g in sorted(geom_list, key=lambda g: -g.length):
+                        if g.geom_type != 'LineString' or g.length < 150.0:
+                            continue
+                        if is_inside_table(g.centroid.x, g.centroid.y):
+                            continue
+                        if g.intersection(site_poly).length > g.length * 0.2:
+                            continue
+                        dist_to_site = g.distance(site_poly)
+                        if not (15.0 <= dist_to_site <= 130.0):
+                            continue
+                        gcs = list(g.coords)
+                        gx0, gy0 = gcs[0][0], gcs[0][1]
+                        gx1, gy1 = gcs[-1][0], gcs[-1][1]
+                        glen = math.hypot(gx1 - gx0, gy1 - gy0)
+                        if glen < 150.0:
+                            continue
+                        ux, uy = (gx1 - gx0) / glen, (gy1 - gy0) / glen
+
+                        # Find all site_poly segments nearly parallel to g within road-width distance
+                        matched_t = []
+                        matched_dists = []
+                        for si in range(len(site_coords_ext) - 1):
+                            sx0, sy0 = site_coords_ext[si][0], site_coords_ext[si][1]
+                            sx1, sy1 = site_coords_ext[si + 1][0], site_coords_ext[si + 1][1]
+                            slen = math.hypot(sx1 - sx0, sy1 - sy0)
+                            if slen < 40.0:
+                                continue
+                            vx, vy = (sx1 - sx0) / slen, (sy1 - sy0) / slen
+                            if abs(ux * vx + uy * vy) < 0.96:
+                                continue
+                            seg_line = LineString([(sx0, sy0), (sx1, sy1)])
+                            seg_dist = g.distance(seg_line)
+                            if not (18.0 <= seg_dist <= 120.0):
+                                continue
+                            t0 = (sx0 - gx0) * ux + (sy0 - gy0) * uy
+                            t1 = (sx1 - gx0) * ux + (sy1 - gy0) * uy
+                            matched_t.extend([t0, t1])
+                            matched_dists.append(seg_dist)
+
+                        if not matched_t:
+                            continue
+                        span_lo = max(0.0, min(matched_t) - 15.0)
+                        span_hi = min(glen, max(matched_t) + 15.0)
+                        if span_hi - span_lo < 120.0:
+                            continue
+
+                        # Inward normal from g toward site_poly centroid
+                        ax, ay = gx0 + span_lo * ux, gy0 + span_lo * uy
+                        bx, by = gx0 + span_hi * ux, gy0 + span_hi * uy
+                        nx, ny = -uy, ux
+                        sc = site_poly.centroid
+                        mid_x, mid_y = (ax + bx) / 2.0, (ay + by) / 2.0
+                        if (sc.x - mid_x) * nx + (sc.y - mid_y) * ny < 0:
+                            nx, ny = -nx, -ny
+                        corridor_depth = max(matched_dists) + 12.0
+
+                        strip_poly = Polygon([
+                            (ax, ay),
+                            (bx, by),
+                            (bx + corridor_depth * nx, by + corridor_depth * ny),
+                            (ax + corridor_depth * nx, ay + corridor_depth * ny),
+                        ])
+                        if not strip_poly.is_valid:
+                            strip_poly = make_valid(strip_poly)
+                        ext_poly = strip_poly.difference(blocks_union).difference(site_poly)
+                        if not existing_roads_union.is_empty:
+                            ext_poly = ext_poly.difference(existing_roads_union)
+                        if hasattr(ext_poly, 'geoms'):
+                            ext_parts = [p for p in ext_poly.geoms if p.geom_type == 'Polygon' and p.area >= 1500.0]
+                            ext_poly = max(ext_parts, key=lambda p: p.area, default=None)
+                        if ext_poly is None or ext_poly.geom_type != 'Polygon' or ext_poly.area < 1500.0:
+                            continue
+
+                        # Verify road context: reject title-block / sheet-header areas
+                        site_guard = site_poly.buffer(3.0)
+                        spans_in_corridor = [
+                            sp for sp in all_spans
+                            if ext_poly.contains(Point(sp["cx"], sp["cy"])) and not site_guard.contains(Point(sp["cx"], sp["cy"]))
+                        ]
+                        # Reconstruct dynamic label from PDF spans along corridor direction
+                        sorted_spans = sorted(
+                            spans_in_corridor,
+                            key=lambda sp: (sp["cx"] - gx0) * ux + (sp["cy"] - gy0) * uy
+                        )
+                        reconstructed_parts = []
+                        prev_t = None
+                        prev_sz = 10.0
+                        for sp in sorted_spans:
+                            t_sp = (sp["cx"] - gx0) * ux + (sp["cy"] - gy0) * uy
+                            txt_sp = sp["text"].strip()
+                            if not txt_sp:
+                                continue
+                            if prev_t is not None and (t_sp - prev_t) > max(18.0, prev_sz * 1.6):
+                                reconstructed_parts.append(" ")
+                            reconstructed_parts.append(txt_sp)
+                            prev_t = t_sp
+                            prev_sz = float(sp.get("size") or 10.0)
+                        dynamic_label = re.sub(r"\s+", " ", "".join(reconstructed_parts)).strip()
+
+                        joined_upper = " ".join(sp["text"].upper() for sp in sorted_spans)
+                        compact_upper = dynamic_label.replace(" ", "").upper()
+                        has_road_kw = any(kw in joined_upper or kw in compact_upper for kw in ("ROAD", "HIGHWAY", "STREET", "AVENUE", "D.P", "WIDE", "LANE"))
+                        has_title_kw = any(kw in joined_upper for kw in ("PLOTTING", "PROJECT", "DEVELOPER", "ARCHITECT", "ENGINEER", "CLIENT"))
+                        if has_title_kw or (spans_in_corridor and not has_road_kw):
+                            continue
+
+                        ext_coords = [[round(float(x), 2), round(float(y), 2)] for x, y in ext_poly.exterior.coords]
+                        eb = ext_poly.bounds
+                        e_sqm = round(ext_poly.area / pts_per_sqm, 2)
+                        road_label = dynamic_label if (dynamic_label and has_road_kw) else "External Access Road"
+                        infrastructure_roads.append({
+                            "id": f"road-extracted-{len(infrastructure_roads)+1}",
+                            "name": road_label,
+                            "roadClass": "EXTERNAL",
+                            "coordinates": ext_coords,
+                            "bounds": [round(eb[0], 2), round(eb[1], 2), round(eb[2] - eb[0], 2), round(eb[3] - eb[1], 2)],
+                            "calculatedAreaSqm": e_sqm,
+                            "calculatedAreaSqft": round(e_sqm * 10.7639, 2)
+                        })
+                        existing_roads_union = unary_union([existing_roads_union, ext_poly])
+
     # ---------------------------------------------------------
     # 5. AUTOMATED OVERLAP & TOPOLOGY AUDIT (Shapely STRtree)
     # ---------------------------------------------------------

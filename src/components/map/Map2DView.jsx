@@ -132,22 +132,46 @@ export default function Map2DView({ onOpenBookingModal }) {
     return { x: cx / pts.length, y: cy / pts.length };
   };
 
-  const bounds = React.useMemo(() => {
-    if (!layoutPlots || layoutPlots.length === 0) {
-      return { minX: 0, minY: 0, maxX: 1200, maxY: 800, width: 1200, height: 800 };
+  const currentInfra = React.useMemo(() => {
+    const raw = currentLayout?.infrastructureGeometry || currentLayout?.infrastructure_geometry;
+    if (!raw) return { roads: [], openSpaces: [], siteBoundary: null, roadBoundaries: [], buildings: [], waterBodies: [], utilityCorridors: [] };
+    if (typeof raw === 'string') {
+      try { return JSON.parse(raw); } catch (_) { return { roads: [], openSpaces: [] }; }
     }
+    return raw;
+  }, [currentLayout]);
+
+  const toSvgRing = (ring) => {
+    if (!Array.isArray(ring) || ring.length < 3) return '';
+    return `${ring.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ')} Z`;
+  };
+
+  const toSvgPolygonPath = (item) => {
+    const outer = item?.coordinates || item?.polygonGeometry;
+    const outerStr = toSvgRing(outer);
+    if (!outerStr) return '';
+    const holeStrs = Array.isArray(item?.interiors) ? item.interiors.map(toSvgRing).filter(Boolean) : [];
+    return [outerStr, ...holeStrs].join(' ');
+  };
+
+  const bounds = React.useMemo(() => {
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    layoutPlots.forEach((p) => {
-      const coords = p.polygonGeometry;
-      if (coords && Array.isArray(coords)) {
-        coords.forEach(([x, y]) => {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        });
-      }
-    });
+    const expand = (coords) => {
+      if (!Array.isArray(coords)) return;
+      coords.forEach((pt) => {
+        if (!Array.isArray(pt) || pt.length < 2) return;
+        const [x, y] = pt;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      });
+    };
+    (layoutPlots || []).forEach((p) => expand(p.polygonGeometry));
+    (currentInfra.roads || []).forEach((r) => expand(r.coordinates));
+    (currentInfra.openSpaces || []).forEach((o) => expand(o.coordinates));
+    (currentInfra.roadBoundaries || []).forEach((rb) => expand(rb.coordinates));
+    if (currentInfra.siteBoundary?.coordinates) expand(currentInfra.siteBoundary.coordinates);
     if (!isFinite(minX) || !isFinite(maxX)) {
       return { minX: 0, minY: 0, maxX: 1200, maxY: 800, width: 1200, height: 800 };
     }
@@ -164,7 +188,7 @@ export default function Map2DView({ onOpenBookingModal }) {
       width: Math.ceil(Math.max(200, cMaxX - cMinX)),
       height: Math.ceil(Math.max(200, cMaxY - cMinY))
     };
-  }, [layoutPlots]);
+  }, [layoutPlots, currentInfra]);
 
   return (
     <div className="p-6 lg:p-10 max-w-[1440px] mx-auto space-y-6 animate-in fade-in duration-300">
@@ -357,14 +381,108 @@ export default function Map2DView({ onOpenBookingModal }) {
                   </g>
                 )}
 
-                {/* Road Network Overlays */}
-                <rect x="25" y="15" width="900" height="25" fill="rgba(255,255,255,0.05)" rx="4" />
-                <text x="450" y="32" fill="rgba(255,255,255,0.3)" fontSize="10" fontFamily="monospace" textAnchor="middle">
-                  MAIN 40FT ACCESS ROAD
-                </text>
+                {/* Data-Driven Extracted Cadastral Infrastructure (Site Boundary, Roads, Road Boundaries, Open Spaces) */}
+                {currentInfra.siteBoundary?.coordinates?.length >= 3 && (
+                  <path
+                    d={toSvgPolygonPath(currentInfra.siteBoundary)}
+                    fill="none"
+                    stroke="#f59e0b"
+                    strokeWidth="2"
+                    strokeDasharray="8 4"
+                  />
+                )}
 
-                <rect x="25" y="152" width="900" height="20" fill="rgba(255,255,255,0.05)" rx="4" />
-                <rect x="25" y="298" width="900" height="20" fill="rgba(255,255,255,0.05)" rx="4" />
+                {(currentInfra.roads || []).map((road, idx) => {
+                  const d = toSvgPolygonPath(road);
+                  if (!d) return null;
+                  const c = getCentroid(road.coordinates || []);
+                  return (
+                    <g key={road.id || `infra-road-${idx}`}>
+                      <path
+                        d={d}
+                        fill="rgba(100,116,139,0.45)"
+                        fillRule="evenodd"
+                        stroke="#94a3b8"
+                        strokeWidth="1.2"
+                      />
+                      {road.name && (
+                        <text
+                          x={c.x}
+                          y={c.y}
+                          fill="rgba(255,255,255,0.7)"
+                          fontSize="10"
+                          fontFamily="monospace"
+                          textAnchor="middle"
+                          pointerEvents="none"
+                        >
+                          {road.name}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {(currentInfra.roadBoundaries || []).map((rb, idx) => {
+                  const pts = rb.coordinates || [];
+                  if (pts.length < 2) return null;
+                  const d = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ');
+                  return (
+                    <path
+                      key={rb.id || `infra-rb-${idx}`}
+                      d={d}
+                      fill="none"
+                      stroke="#cbd5e1"
+                      strokeWidth="1.5"
+                      strokeDasharray="6 3"
+                    />
+                  );
+                })}
+
+                {(currentInfra.openSpaces || []).map((space, idx) => {
+                  const d = toSvgPolygonPath(space);
+                  if (!d) return null;
+                  const c = getCentroid(space.coordinates || []);
+                  return (
+                    <g key={space.id || `infra-open-${idx}`}>
+                      <path
+                        d={d}
+                        fill="rgba(34,197,94,0.22)"
+                        fillRule="evenodd"
+                        stroke="#4ade80"
+                        strokeWidth="1.2"
+                      />
+                      {space.name && (
+                        <text
+                          x={c.x}
+                          y={c.y}
+                          fill="#86efac"
+                          fontSize="9.5"
+                          fontWeight="bold"
+                          fontFamily="monospace"
+                          textAnchor="middle"
+                          pointerEvents="none"
+                        >
+                          {space.name}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {(currentInfra.waterBodies || []).map((wb, idx) => {
+                  const d = toSvgPolygonPath(wb);
+                  return d ? <path key={wb.id || `infra-wb-${idx}`} d={d} fill="rgba(14,165,233,0.35)" stroke="#38bdf8" strokeWidth="1.2" /> : null;
+                })}
+
+                {(currentInfra.buildings || []).map((bldg, idx) => {
+                  const d = toSvgPolygonPath(bldg);
+                  return d ? <path key={bldg.id || `infra-bldg-${idx}`} d={d} fill="rgba(148,163,184,0.45)" stroke="#cbd5e1" strokeWidth="1.2" /> : null;
+                })}
+
+                {(currentInfra.utilityCorridors || []).map((util, idx) => {
+                  const d = toSvgPolygonPath(util);
+                  return d ? <path key={util.id || `infra-util-${idx}`} d={d} fill="rgba(245,158,11,0.25)" stroke="#fbbf24" strokeWidth="1.2" strokeDasharray="4 3" /> : null;
+                })}
 
                 {/* Render Plot Vector Polygons */}
                 {layoutPlots.map((plot) => {
