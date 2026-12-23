@@ -16,16 +16,16 @@ fi
 
 echo "Using Python interpreter: $($PY_BIN -c 'import sys; print(sys.executable)')"
 
-# Install Python dependencies without silently ignoring failures
-if "$PY_BIN" -m pip install --no-cache-dir --break-system-packages -r requirements.txt 2>/dev/null; then
-  ACTIVE_PY="$PY_BIN"
-elif "$PY_BIN" -m pip install --no-cache-dir --user -r requirements.txt 2>/dev/null; then
+# Prefer a project-local .venv so dependencies persist in Render's uploaded build artifact
+if "$PY_BIN" -m venv .venv 2>/dev/null; then
+  ACTIVE_PY=".venv/bin/python"
+  "$ACTIVE_PY" -m pip install --no-cache-dir --upgrade pip
+  "$ACTIVE_PY" -m pip install --no-cache-dir -r requirements.txt
+elif "$PY_BIN" -m pip install --no-cache-dir --break-system-packages -r requirements.txt 2>/dev/null; then
   ACTIVE_PY="$PY_BIN"
 else
-  echo "System/user pip failed; creating local .venv..."
-  "$PY_BIN" -m venv .venv
-  ACTIVE_PY=".venv/bin/python"
-  "$ACTIVE_PY" -m pip install --no-cache-dir -r requirements.txt
+  ACTIVE_PY="$PY_BIN"
+  "$ACTIVE_PY" -m pip install --no-cache-dir --user -r requirements.txt
 fi
 
 # Build-time verification using the exact active Python interpreter and persist its path for Node.js

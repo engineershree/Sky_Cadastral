@@ -61,6 +61,13 @@ after(() => {
   }
 });
 
+test('Functional: GET / and HEAD / return 200 without 404 on backend-only deploy', async () => {
+  const getRes = await fetch(`${BASE_URL}/`);
+  assert.strictEqual(getRes.status, 200);
+  const headRes = await fetch(`${BASE_URL}/`, { method: 'HEAD' });
+  assert.strictEqual(headRes.status, 200);
+});
+
 test('Functional: GET /api/layouts/:id returns 404 for nonexistent layout', async () => {
   const res = await fetch(`${BASE_URL}/api/layouts/NONEXISTENT_LAYOUT_999`);
   assert.strictEqual(res.status, 404);

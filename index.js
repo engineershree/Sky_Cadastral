@@ -3688,12 +3688,20 @@ if (fs.existsSync(distPath)) {
     if (req.path.startsWith('/api')) return next();
     res.sendFile(path.join(distPath, 'index.html'));
   });
+} else {
+  app.get('/', (req, res) => {
+    res.status(200).json({
+      status: 'online',
+      service: 'sky-cadastral-backend',
+      health: '/api/health'
+    });
+  });
 }
 
 app.listen(PORT, () => {
   console.log(`🚀 Sky Cadastral Backend API running on http://localhost:${PORT}`);
   if (process.env.DATABASE_URL) {
-    console.log(`Connected to Neon DB: ${process.env.DATABASE_URL.split('@')[1] || 'Neon Postgres'}`);
+    console.log('Connected to PostgreSQL database');
   } else {
     console.log('Running in local DB / SQLite / In-Memory cache mode');
   }
